@@ -271,23 +271,35 @@ fn test_spoofed_immune_name_outside_system_paths_is_not_immune() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let fake = dir.join("sshd");
-    std::fs::copy("/bin/sleep", &fake).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(&fake, "#!/bin/sh\nread _\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    // A test running in parallel may fork while the copy's write handle is still open,
+    // A test running in parallel may fork while the script's write handle is still open,
     // so exec can briefly fail with ETXTBSY; retry instead of failing the test.
-    let mut spawned = std::process::Command::new(&fake).arg("30").spawn();
+    let mut spawned = std::process::Command::new(&fake)
+        .stdin(std::process::Stdio::piped())
+        .spawn();
     for _ in 0..50 {
         match &spawned {
             Err(e) if e.raw_os_error() == Some(26) => {
                 std::thread::sleep(std::time::Duration::from_millis(20));
-                spawned = std::process::Command::new(&fake).arg("30").spawn();
+                spawned = std::process::Command::new(&fake)
+                    .stdin(std::process::Stdio::piped())
+                    .spawn();
             }
             _ => break,
         }
     }
     let mut child = spawned.unwrap();
     let pid = child.id() as i32;
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    let cmdline_path = format!("/proc/{pid}/cmdline");
+    for _ in 0..20 {
+        if std::fs::read(&cmdline_path).is_ok_and(|b| !b.is_empty()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 
     let res = kernel_terminate_process(pid);
     let _ = child.kill();
