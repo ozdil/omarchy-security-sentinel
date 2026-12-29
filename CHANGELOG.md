@@ -3,6 +3,66 @@
 All notable changes to Security Sentinel are listed here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.6.0] - Unreleased
+
+Omarchy 4.6 / Qt 6.12 compatibility, vertical bar support, standalone theme
+and launcher improvements, and additional Rust hardening.
+
+### Fixed
+
+- **Omarchy 4.6 / Qt 6.12 (`Panel.qml`)**: qualified all `Color.*` lookups via
+  `import qs.Commons as Commons`, standardized theme tokens (`vertical`,
+  `barSize`, `foreground`, `accent`, `urgent`, `warning`, `textSecondary`,
+  `textTertiary`, `subtleFill`, `hoverFill`, `selectedFill`, `fontFamily`),
+  removed hardcoded modal backdrop colors, switched the fallback manifest path
+  to `XDG_CONFIG_HOME` / `HOME`, and stopped `toggleUsbArmorProc` on teardown.
+- **Vertical bar & panel polish**: added vertical bar sizing (`root.vertical` /
+  `root.barSize`), hid horizontal text badges on vertical bars in favor of a
+  compact status dot and `root.barForeground`-tinted shield icon, wrapped the
+  subsystem list and About modal in scrollable `Flickable` views, added empty
+  and retry states, enforced `https://`-only URL opening, and updated About
+  copy and metadata fallback to English / `1.6.0`.
+- **Standalone UI (`qml/*`)**: fixed the `Theme.qml` `Qt.rgba` string-channel
+  bug via `Qt.color(...)` with `try/catch`, added luminance-based light-theme
+  detection when `mode` is absent, unified the font family to
+  `"JetBrainsMono Nerd Font"`, respected `XDG_STATE_HOME`, added process
+  cleanup, `stderr` error display, hover/empty states, and overflow clipping in
+  `MainWindow.qml`, and refreshed telemetry when `shell.qml` becomes visible.
+- **Launcher (`sentinel-dashboard`)**: preserved `OMARCHY_PATH`, XDG paths,
+  Wayland/Display/D-Bus/Hyprland, `QT_QPA_PLATFORM`, and locale variables
+  across `env -i`; tried `omarchy-shell ozdil.security-sentinel toggle` first
+  before `quickshell ipc call`; and added explicit `--standalone` support.
+
+### Security
+
+- Rejected USB interface nodes (`:` in bus IDs) in `kernel_deauth_usb` /
+  `kernel_reauth_usb` so hub interfaces cannot bypass hub protection, and
+  detected hubs by interface class `09` as well as `bDeviceClass`.
+- Moved the default tripwire decoy canary out of shared `/tmp` into
+  `$XDG_RUNTIME_DIR/omarchy-security-sentinel/` (falling back to the state
+  directory), used `symlink_metadata` instead of `exists()` to catch dangling
+  symlinks across state, tripwire, USB Armor, and forensic paths, tightened
+  ownership/mode checks on atomic writes and `armor_lock`, and eliminated
+  remaining TOCTOU checks on the blackout marker.
+- Used absolute binary paths (`omarchy-dns`, `nmcli`,
+  `omarchy-notification-send`, `notify-send`), added `--` argument separators
+  for connection names and notification text, fixed `\\` unescaping in
+  `nmcli -t` connection parsing, required absolute `HOME` for
+  `scrub_downloads`, sanitized control characters in process anomalies,
+  `checkupdates` lines, and journal entries, required trailing slashes on
+  `/tmp/`, `/dev/shm/`, and `/var/tmp/` execution checks, made
+  `run_cmd_write_stdin_bounded` non-blocking with deadline polling, avoided
+  signalling reaped PGIDs, captured truncated cmdline prefixes in forensics,
+  and replaced manual JSON formatting and serialization `.unwrap()` calls in
+  `main.rs` with safe `serde_json` handling.
+
+### Changed
+
+- Updated `manifest.json` (`1.6.0`, `activation: "on-demand"`, complete
+  `barWidget` metadata, removed self-declared `verified` flag), `Cargo.toml`,
+  `PKGBUILD`, `README.md`, and `README.tr.md`, and tightened `shellcheck` in
+  CI.
+
 ## [1.5.0] - Unreleased
 
 Fixes from a second full-stack analysis (engine, panel, dashboard,

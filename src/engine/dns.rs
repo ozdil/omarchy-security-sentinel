@@ -2,14 +2,25 @@
 
 use super::*;
 
+fn omarchy_dns_bin() -> Option<&'static str> {
+    ["/usr/bin/omarchy-dns", "/bin/omarchy-dns"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+}
+
 pub(crate) fn check_dns_leak() -> (ModuleStatus, bool) {
     let deadline = Instant::now() + Duration::from_millis(1500);
-    let current_provider =
-        if let Some(out) = run_cmd_bounded("omarchy-dns", &[], &[], deadline, 4096) {
-            String::from_utf8_lossy(&out).trim().to_string()
-        } else {
-            "Unknown".to_string()
-        };
+    let current_provider = omarchy_dns_bin()
+        .and_then(|bin| run_cmd_bounded(bin, &[], &[], deadline, 4096))
+        .map(|out| {
+            String::from_utf8_lossy(&out)
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect::<String>()
+        })
+        .unwrap_or_else(|| "Unknown".to_string());
 
     let is_dot = current_provider == "Cloudflare" || current_provider == "Google";
     let is_custom = current_provider == "Custom";
@@ -76,8 +87,9 @@ pub(crate) fn check_dns_leak() -> (ModuleStatus, bool) {
 }
 
 pub(crate) fn toggle_dns() -> Result<bool, String> {
+    let bin = omarchy_dns_bin().ok_or("omarchy-dns is not available")?;
     let deadline = Instant::now() + Duration::from_millis(1500);
-    let current = run_cmd_bounded("omarchy-dns", &[], &[], deadline, 4096)
+    let current = run_cmd_bounded(bin, &[], &[], deadline, 4096)
         .map(|o| String::from_utf8_lossy(&o).trim().to_string())
         .ok_or("omarchy-dns is not available")?;
 
@@ -89,7 +101,7 @@ pub(crate) fn toggle_dns() -> Result<bool, String> {
     }
     let enable = !(current == "Cloudflare" || current == "Google");
     let target = if enable { "Cloudflare" } else { "DHCP" };
-    if !run_ok("omarchy-dns", &[target], Duration::from_secs(5)) {
+    if !run_ok(bin, &[target], Duration::from_secs(5)) {
         return Err(format!("omarchy-dns {} failed", target));
     }
     notify_desktop(

@@ -74,7 +74,7 @@ jobs:
 
       - name: shellcheck
         run: |
-          shellcheck --severity=warning sentinel-dashboard
+          shellcheck sentinel-dashboard
           shellcheck --severity=warning -s bash omarchy-security-sentinel.install
 
       - name: PKGBUILD

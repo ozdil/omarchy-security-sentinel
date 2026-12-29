@@ -9,23 +9,41 @@ fi
 
 # Re-exec through fixed trusted shell under sanitized environment (/usr/bin/env -i)
 if [ "${SENTINEL_SECURE_ENV:-0}" != "1" ]; then
-    exec /usr/bin/env -i \
-        PATH="/usr/bin:/bin:${HOME}/.local/bin:${HOME}/.cargo/bin" \
-        HOME="${HOME}" \
-        USER="${USER:-$(/usr/bin/id -un 2>/dev/null || echo "user")}" \
-        LANG="${LANG:-C.UTF-8}" \
-        LC_ALL="${LC_ALL:-C.UTF-8}" \
-        DISPLAY="${DISPLAY:-}" \
-        WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}" \
-        XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(/usr/bin/id -u 2>/dev/null || echo 1000)}" \
-        XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}" \
-        XDG_CACHE_HOME="${XDG_CACHE_HOME:-${HOME}/.cache}" \
-        DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-        XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-}" \
-        XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-}" \
-        HYPRLAND_INSTANCE_SIGNATURE="${HYPRLAND_INSTANCE_SIGNATURE:-}" \
-        SENTINEL_SECURE_ENV=1 \
-        /bin/bash -p "$0" "$@"
+    if [[ -z "${HOME:-}" || "${HOME}" != /* ]]; then
+        echo "Security Error: HOME must be set to an absolute path" >&2
+        exit 1
+    fi
+
+    env_args=(
+        "PATH=/usr/bin:/bin:${HOME}/.local/bin:${HOME}/.cargo/bin"
+        "HOME=${HOME}"
+        "USER=${USER:-$(/usr/bin/id -un 2>/dev/null || echo "user")}"
+        "XDG_STATE_HOME=${XDG_STATE_HOME:-${HOME}/.local/state}"
+        "XDG_DATA_HOME=${XDG_DATA_HOME:-${HOME}/.local/share}"
+        "XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-${HOME}/.config}"
+        "XDG_CACHE_HOME=${XDG_CACHE_HOME:-${HOME}/.cache}"
+        "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(/usr/bin/id -u 2>/dev/null || echo 1000)}"
+        "LANG=${LANG:-C.UTF-8}"
+        "LC_ALL=${LC_ALL:-C.UTF-8}"
+        "SENTINEL_SECURE_ENV=1"
+    )
+
+    for opt_var in \
+        OMARCHY_PATH \
+        WAYLAND_DISPLAY \
+        DISPLAY \
+        DBUS_SESSION_BUS_ADDRESS \
+        XDG_CURRENT_DESKTOP \
+        XDG_SESSION_TYPE \
+        HYPRLAND_INSTANCE_SIGNATURE \
+        QT_QPA_PLATFORM
+    do
+        if [ -n "${!opt_var:-}" ]; then
+            env_args+=("${opt_var}=${!opt_var}")
+        fi
+    done
+
+    exec /usr/bin/env -i "${env_args[@]}" /bin/bash -p "$0" "$@"
 fi
 
 # Reject unexpected build and loader controls
@@ -38,6 +56,31 @@ done
 
 DIR="$(cd "$(/usr/bin/dirname "$(/usr/bin/realpath "${BASH_SOURCE[0]}")")" && /usr/bin/pwd)"
 
+MODE="toggle"
+if [[ "${1:-}" == "--cli" ]]; then
+    MODE="cli"
+    shift
+elif [[ "${1:-}" == "--standalone" ]]; then
+    MODE="standalone"
+    shift
+fi
+
+# Default mode: toggle the Omarchy bar panel first before launching standalone UI
+if [[ "${MODE}" == "toggle" ]]; then
+    OMARCHY_SHELL_BIN=""
+    if [[ -x /usr/bin/omarchy-shell ]]; then
+        OMARCHY_SHELL_BIN="/usr/bin/omarchy-shell"
+    elif [[ -n "${OMARCHY_PATH:-}" && "${OMARCHY_PATH}" == /* && "${OMARCHY_PATH}" != *..* && -x "${OMARCHY_PATH}/bin/omarchy-shell" ]]; then
+        OMARCHY_SHELL_BIN="${OMARCHY_PATH}/bin/omarchy-shell"
+    fi
+
+    if [[ -n "${OMARCHY_SHELL_BIN}" ]]; then
+        if "${OMARCHY_SHELL_BIN}" ozdil.security-sentinel toggle >/dev/null 2>&1; then
+            exit 0
+        fi
+    fi
+fi
+
 # Resolve trusted quickshell binary
 QUICKSHELL_BIN=""
 if [[ -x /usr/bin/quickshell ]]; then
@@ -48,8 +91,8 @@ elif [[ -x "${HOME}/.local/bin/quickshell" ]]; then
     QUICKSHELL_BIN="${HOME}/.local/bin/quickshell"
 fi
 
-# Prefer native Quickshell standalone UI if available
-if [[ "${1:-}" != "--cli" && -n "${QUICKSHELL_BIN}" ]]; then
+# Prefer native Quickshell standalone UI when not in --cli mode
+if [[ "${MODE}" != "cli" && -n "${QUICKSHELL_BIN}" ]]; then
     QML_SHELL="${DIR}/qml/shell.qml"
     # Packaged installs put this script in /usr/bin and the QML in the package's own dir
     if [[ ! -f "${QML_SHELL}" ]]; then
@@ -65,18 +108,14 @@ if [[ "${1:-}" != "--cli" && -n "${QUICKSHELL_BIN}" ]]; then
     fi
 fi
 
-if [[ "${1:-}" == "--cli" ]]; then
-    shift
-fi
-
 BIN="${DIR}/sentinel-engine"
 if [[ -x "${BIN}" ]]; then
-    "${BIN}" "$@"
+    exec "${BIN}" "$@"
 elif [[ ! -f "${DIR}/Cargo.toml" ]]; then
     echo "Error: sentinel-engine not found next to ${BASH_SOURCE[0]} and no source tree to build from" >&2
     exit 1
 else
     echo "Building sentinel-engine from source..." >&2
-    (cd "${DIR}" && cargo build --release --locked && install -m 755 "${DIR}/target/release/sentinel-engine" "${BIN}")
-    "${BIN}" "$@"
+    (cd "${DIR}" && cargo build --release --locked && /usr/bin/install -m 755 "${DIR}/target/release/sentinel-engine" "${BIN}")
+    exec "${BIN}" "$@"
 fi

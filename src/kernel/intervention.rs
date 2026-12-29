@@ -770,16 +770,13 @@ pub fn kernel_reauth_usb(bus_id: &str) -> InterventionResult {
     kernel_set_usb_authorized(bus_id, true)
 }
 
-/// Root hub (`usbN`) or a device whose class is hub (09)
+/// Root hub (`usbN`), device class hub (09), or a device exposing only hub interfaces
 fn is_usb_hub(bus_id: &str) -> bool {
+    let dev_dir = Path::new("/sys/bus/usb/devices").join(bus_id);
     bus_id.starts_with("usb")
-        || read_proc_bounded(
-            &Path::new("/sys/bus/usb/devices")
-                .join(bus_id)
-                .join("bDeviceClass"),
-            16,
-        )
-        .is_ok_and(|c| String::from_utf8_lossy(&c).trim() == "09")
+        || read_proc_bounded(&dev_dir.join("bDeviceClass"), 16)
+            .is_ok_and(|c| String::from_utf8_lossy(&c).trim() == "09")
+        || crate::usb::read_fingerprint(&dev_dir).is_some_and(|fp| fp.is_hub())
 }
 
 fn kernel_set_usb_authorized(bus_id: &str, authorize: bool) -> InterventionResult {
@@ -802,15 +799,16 @@ fn kernel_set_usb_authorized(bus_id: &str, authorize: bool) -> InterventionResul
     };
     let clean_id = bus_id.trim();
 
-    // Strict validation: bus_id must only consist of alphanumeric characters, hyphens, and dots.
-    // Prevent path traversal and hidden file injection.
+    // Strict validation: device bus_id must only consist of ASCII alphanumeric chars,
+    // hyphens, and dots. ':' is rejected so interface nodes (e.g. "1-1:1.0" of a hub)
+    // cannot bypass the hub protection check.
     if clean_id.is_empty()
         || clean_id.len() > 32
         || clean_id.contains("..")
         || clean_id.starts_with('.')
         || !clean_id
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == ':')
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
     {
         return InterventionResult::err(action, clean_id, "Invalid USB Bus ID format");
     }
@@ -1126,26 +1124,29 @@ fn get_private_state_dir() -> Result<PathBuf, String> {
     };
     let state_dir = base.join("omarchy/security-sentinel");
 
-    if state_dir.exists() {
-        let meta = std::fs::symlink_metadata(&state_dir)
-            .map_err(|e| format!("Failed to read state dir metadata: {}", e))?;
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "State directory {} is a symlink",
-                state_dir.display()
-            ));
+    match std::fs::symlink_metadata(&state_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(format!(
+                    "State directory {} is a symlink or not a directory",
+                    state_dir.display()
+                ));
+            }
+            // SAFETY: getuid has no preconditions
+            if meta.uid() != unsafe { getuid() } {
+                return Err(format!(
+                    "State directory {} is not owned by current user",
+                    state_dir.display()
+                ));
+            }
+            let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
         }
-        // SAFETY: getuid has no preconditions
-        if meta.uid() != unsafe { getuid() } {
-            return Err(format!(
-                "State directory {} is not owned by current user",
-                state_dir.display()
-            ));
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(&state_dir)
+                .map_err(|err| format!("Failed to create private state directory: {}", err))?;
+            let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
         }
-    } else {
-        std::fs::create_dir_all(&state_dir)
-            .map_err(|e| format!("Failed to create private state directory: {}", e))?;
-        let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
+        Err(e) => return Err(format!("Failed to read state dir metadata: {}", e)),
     }
 
     Ok(state_dir)
@@ -1159,8 +1160,59 @@ fn write_private_file(path: &Path, content: &[u8]) {
         .custom_flags(O_NOFOLLOW)
         .mode(0o600);
     if let Ok(mut file) = opts.open(path) {
+        let Ok(meta) = file.metadata() else {
+            return;
+        };
+        // SAFETY: getuid has no preconditions
+        if !meta.is_file() || meta.uid() != unsafe { getuid() } {
+            return;
+        }
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
         let _ = file.write_all(content);
     }
+}
+
+fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!("Failed to open {}: {}", path.display(), e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed to read metadata on {}: {}", path.display(), e))?;
+    // SAFETY: getuid has no preconditions
+    if !meta.is_file() || meta.uid() != unsafe { getuid() } {
+        return Err(format!(
+            "{} is not a user-owned regular file",
+            path.display()
+        ));
+    }
+    let mut buf = Vec::new();
+    (&mut file)
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Read failed on {}: {}", path.display(), e))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "File {} exceeded limit of {} bytes",
+            path.display(),
+            max_bytes
+        ));
+    }
+    Ok(buf)
+}
+
+fn read_proc_prefix(path: &Path, max_bytes: usize) -> Option<(Vec<u8>, bool)> {
+    let mut file = File::open(path).ok()?;
+    let mut buf = Vec::new();
+    (&mut file)
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    let truncated = buf.len() > max_bytes;
+    buf.truncate(max_bytes);
+    Some((buf, truncated))
 }
 
 /// Captures cryptographic forensic evidence (executable hash, cmdline, comm)
@@ -1176,16 +1228,37 @@ fn capture_forensic_evidence(pid: i32) {
     } else {
         "UNREADABLE".to_string()
     };
-    let cmdline = read_proc_bounded(&proc_dir.join("cmdline"), 65536)
-        .map(|b| String::from_utf8_lossy(&b).replace('\0', " "))
-        .unwrap_or_else(|_| "UNKNOWN".to_string());
+    let (cmdline, cmdline_truncated) = match read_proc_prefix(&proc_dir.join("cmdline"), 65536) {
+        Some((bytes, truncated)) => (
+            String::from_utf8_lossy(&bytes).replace('\0', " "),
+            truncated,
+        ),
+        None => ("UNKNOWN".to_string(), false),
+    };
     let comm = read_proc_bounded(&proc_dir.join("comm"), 256)
         .map(|b| String::from_utf8_lossy(&b).trim().to_string())
         .unwrap_or_else(|_| "UNKNOWN".to_string());
 
     let state_dir = base.join("forensics");
-    let _ = std::fs::create_dir_all(&state_dir);
-    let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
+    match std::fs::symlink_metadata(&state_dir) {
+        Ok(meta) => {
+            // SAFETY: getuid has no preconditions
+            if meta.file_type().is_symlink()
+                || !meta.file_type().is_dir()
+                || meta.uid() != unsafe { getuid() }
+            {
+                return;
+            }
+            let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::create_dir_all(&state_dir).is_err() {
+                return;
+            }
+            let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Err(_) => return,
+    }
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -1197,6 +1270,7 @@ fn capture_forensic_evidence(pid: i32) {
         "pid": pid,
         "comm": comm,
         "cmdline": cmdline,
+        "cmdline_truncated": cmdline_truncated,
         "exe_sha256": exe_hash,
         "timestamp": timestamp,
     })) {
@@ -1238,11 +1312,7 @@ fn blackout_marker_matches_boot() -> bool {
         return false;
     };
     let marker = dir.join(BLACKOUT_MARKER);
-    match std::fs::symlink_metadata(&marker) {
-        Ok(meta) if meta.is_file() => {}
-        _ => return false,
-    }
-    match (read_proc_bounded(&marker, 128), current_boot_id()) {
+    match (read_regular_file_bounded(&marker, 128), current_boot_id()) {
         (Ok(bytes), Some(boot_id)) => String::from_utf8_lossy(&bytes).trim() == boot_id,
         _ => false,
     }

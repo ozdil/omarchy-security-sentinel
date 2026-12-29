@@ -37,6 +37,7 @@ pub(crate) fn assemble_report(
 
     let kernel_capabilities = probe_kernel_capabilities();
 
+    let now = unix_now();
     SentinelReport {
         overall_status: threat_level.overall_status().to_string(),
         threat_level,
@@ -52,8 +53,8 @@ pub(crate) fn assemble_report(
         ai_anomalies,
         kernel_capabilities,
         modules,
-        timestamp: utc_timestamp(unix_now()),
-        generated_at: unix_now(),
+        timestamp: utc_timestamp(now),
+        generated_at: now,
     }
 }
 

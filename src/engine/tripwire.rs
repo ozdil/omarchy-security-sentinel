@@ -3,11 +3,11 @@
 use super::*;
 
 pub(crate) fn check_tripwire() -> ModuleStatus {
-    // SAFETY: getuid has no preconditions
-    let decoy = PathBuf::from(format!("/tmp/.omarchy_canary.{}.token", unsafe {
-        getuid()
-    }));
-    check_tripwire_in(&get_state_dir(), &decoy)
+    let state_dir = get_state_dir();
+    let decoy = get_runtime_dir()
+        .unwrap_or_else(|| state_dir.clone())
+        .join("canary.decoy.token");
+    check_tripwire_in(&state_dir, &decoy)
 }
 
 const DECOY_TOKEN: &[u8] = b"OMARCHY_MILITARY_TRIPWIRE_TMP_CANARY\n";
@@ -26,9 +26,10 @@ fn primary_seal(dir: &Path) -> (Seal, String) {
     let hash_path = dir.join("canary.sha256");
     let armed_path = dir.join("canary.armed");
 
-    let token_exists = token_path.exists();
-    let hash_exists = hash_path.exists();
-    if !armed_path.exists() {
+    // symlink_metadata avoids treating a dangling symlink as "missing"
+    let token_exists = fs::symlink_metadata(&token_path).is_ok();
+    let hash_exists = fs::symlink_metadata(&hash_path).is_ok();
+    if fs::symlink_metadata(&armed_path).is_err() {
         // First run (or an upgrade from a version without the marker): arm the
         // tripwire, keeping an existing token pair as the baseline
         if !token_exists || !hash_exists {
@@ -59,7 +60,7 @@ fn primary_seal(dir: &Path) -> (Seal, String) {
 /// Decoy state: Ok(true) intact, Ok(false) tampered, Err(()) path held by someone else
 fn decoy_state(decoy: &Path) -> Result<bool, ()> {
     if fs::symlink_metadata(decoy).is_err() {
-        // create_new is O_EXCL: never follows or reuses a file planted in the shared /tmp
+        // create_new is O_EXCL: never follows or reuses a pre-existing symlink or file
         let created = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -229,6 +230,21 @@ mod tests {
         check_tripwire_in(&dir, &decoy);
         fs::write(&decoy, b"wiped").unwrap();
         assert_eq!(check_tripwire_in(&dir, &decoy).status, Status::Alert);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tripwire_dangling_symlink_alerts_without_overwrite() {
+        let dir = fresh_dir("dangling");
+        let decoy = dir.join("decoy.token");
+        let token = dir.join("canary.token");
+        std::os::unix::fs::symlink(dir.join("missing_target"), &token).unwrap();
+        let st = check_tripwire_in(&dir, &decoy);
+        assert_eq!(st.status, Status::Alert);
+        assert!(fs::symlink_metadata(&token)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         let _ = fs::remove_dir_all(&dir);
     }
 }

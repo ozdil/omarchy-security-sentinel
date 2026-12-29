@@ -46,9 +46,21 @@ pub(crate) fn write_secure_state_file(path: &Path, content: &[u8]) -> Result<(),
     let parent = path
         .parent()
         .ok_or_else(|| "Invalid state file parent path".to_string())?;
-    if !parent.exists() {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed to create parent dir: {}", e))?;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            // SAFETY: getuid has no preconditions
+            if !meta.file_type().is_dir() || meta.uid() != unsafe { getuid() } {
+                return Err(
+                    "State parent directory is invalid or not owned by current user".to_string(),
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("Failed to create parent dir: {}", err))?;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+        Err(e) => return Err(format!("Cannot inspect state parent dir: {}", e)),
     }
 
     let nanos = SystemTime::now()
@@ -106,15 +118,22 @@ pub(crate) fn write_secure_state_file(path: &Path, content: &[u8]) -> Result<(),
 
     drop(tmp_file);
 
-    if path.exists() {
-        let dest_meta = fs::symlink_metadata(path)
-            .map_err(|e| format!("Cannot check existing target: {}", e))?;
-        if dest_meta.file_type().is_symlink() {
-            return Err("Refusing to overwrite symlinked state file".to_string());
+    // Use symlink_metadata directly: path.exists() returns false for dangling symlinks
+    match fs::symlink_metadata(path) {
+        Ok(dest_meta) => {
+            if dest_meta.file_type().is_symlink() {
+                return Err("Refusing to overwrite symlinked state file".to_string());
+            }
+            if !dest_meta.is_file() {
+                return Err("Target state path is not a regular file".to_string());
+            }
+            // SAFETY: getuid has no preconditions
+            if dest_meta.uid() != unsafe { getuid() } {
+                return Err("Target state file is not owned by current user".to_string());
+            }
         }
-        if !dest_meta.is_file() {
-            return Err("Target state path is not a regular file".to_string());
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Cannot check existing target: {}", e)),
     }
 
     fs::rename(&tmp_path, path).map_err(|e| format!("Atomic state rename failed: {}", e))?;
@@ -124,12 +143,13 @@ pub(crate) fn write_secure_state_file(path: &Path, content: &[u8]) -> Result<(),
 
 /// Reads sensitive state file with bounded buffer, O_NOFOLLOW, and UID verification
 pub(crate) fn read_secure_state_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
-    if !path.exists() {
-        return Err("File does not exist".to_string());
-    }
-
-    let sym_meta =
-        fs::symlink_metadata(path).map_err(|e| format!("symlink_metadata failed: {}", e))?;
+    let sym_meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err("File does not exist".to_string());
+        }
+        Err(e) => return Err(format!("symlink_metadata failed: {}", e)),
+    };
     if sym_meta.file_type().is_symlink() {
         return Err("Symlinks are strictly prohibited for state files".to_string());
     }

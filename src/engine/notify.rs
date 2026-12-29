@@ -2,6 +2,10 @@
 
 use super::*;
 
+fn find_bin(candidates: &[&'static str]) -> Option<&'static str> {
+    candidates.iter().copied().find(|p| Path::new(p).exists())
+}
+
 pub(crate) fn notify_desktop(title: &str, body: &str, is_critical: bool) {
     let urgency = if is_critical { "critical" } else { "normal" };
     let deadline = Instant::now() + Duration::from_millis(1500);
@@ -26,25 +30,35 @@ pub(crate) fn notify_desktop(title: &str, body: &str, is_critical: bool) {
 
     // Try omarchy-notification-send first with explicit shield glyph (Nerd Font) and app identity
     let glyph = "";
-    let status = run_cmd_bounded(
-        "omarchy-notification-send",
-        &[
-            "--app-name",
-            "Security Sentinel",
-            "-g",
-            glyph,
-            "-u",
-            urgency,
-            title,
-            body,
-        ],
-        &extra_envs,
-        deadline,
-        4096,
-    );
+    let status = find_bin(&[
+        "/usr/bin/omarchy-notification-send",
+        "/bin/omarchy-notification-send",
+    ])
+    .and_then(|bin| {
+        run_cmd_bounded(
+            bin,
+            &[
+                "--app-name",
+                "Security Sentinel",
+                "-g",
+                glyph,
+                "-u",
+                urgency,
+                "--",
+                title,
+                body,
+            ],
+            &extra_envs,
+            deadline,
+            4096,
+        )
+    });
 
     // Fallback to notify-send with verified system icon if omarchy-notification-send is absent
     if status.is_none() {
+        let Some(bin) = find_bin(&["/usr/bin/notify-send", "/bin/notify-send"]) else {
+            return;
+        };
         let icon = if is_critical {
             "dialog-warning"
         } else {
@@ -53,7 +67,7 @@ pub(crate) fn notify_desktop(title: &str, body: &str, is_critical: bool) {
         // A fresh budget: the first attempt may have used all of its own
         let deadline = Instant::now() + Duration::from_millis(1500);
         let _ = run_cmd_bounded(
-            "notify-send",
+            bin,
             &[
                 "-a",
                 "Security Sentinel",

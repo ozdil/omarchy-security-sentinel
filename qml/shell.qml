@@ -12,6 +12,9 @@ ShellRoot {
         implicitWidth: 1140
         implicitHeight: 740
         color: Theme.bgBase
+        onVisibleChanged: {
+            if (visible) mainWin.refresh();
+        }
 
         MainWindow {
             id: mainWin

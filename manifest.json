@@ -2,19 +2,29 @@
   "schemaVersion": 1,
   "id": "ozdil.security-sentinel",
   "name": "Security Sentinel",
-  "description": "Unified cyber security sentinel for Omarchy Linux: BadUSB hardware guard, kernel integrity auditor, and zero-trust privacy monitor.",
-  "version": "1.5.0",
-  "author": "Ozan Özdil",
+  "version": "1.6.0",
+  "author": "Ozan Özdil (ozdil)",
   "license": "MIT",
+  "description": "Unified cyber security sentinel for Omarchy Linux: BadUSB hardware guard, kernel integrity auditor, and zero-trust privacy monitor.",
   "kinds": [
     "bar-widget"
   ],
+  "activation": "on-demand",
   "entryPoints": {
     "barWidget": "Panel.qml"
   },
   "barWidget": {
+    "displayName": "Security Sentinel",
+    "description": "Cyber security sentinel: BadUSB hardware guard, kernel integrity, and privacy monitor.",
+    "category": "System",
+    "allowMultiple": false,
     "defaultSection": "right",
-    "description": "Cyber security sentinel: BadUSB hardware guard, kernel integrity, and privacy monitor."
-  },
-  "verified": true
+    "aliases": [
+      "sentinel",
+      "security",
+      "badusb",
+      "firewall",
+      "privacy"
+    ]
+  }
 }

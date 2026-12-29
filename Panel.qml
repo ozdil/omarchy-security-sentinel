@@ -1,8 +1,10 @@
 import QtQuick
+import QtQuick.Controls as QQC
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 Panel {
@@ -11,7 +13,21 @@ Panel {
   ipcTarget: "ozdil.security-sentinel"
   manageIpc: false
 
-  implicitWidth: button.implicitWidth
+  // ---- Omarchy 4.6 theme & layout tokens
+  readonly property bool vertical: bar ? bar.vertical === true : false
+  readonly property real barSize: (bar && bar.thickness > 0) ? bar.thickness : ((bar && bar.size > 0) ? bar.size : (Style.bar.iconSlot || Style.space(28)))
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color accent: Commons.Color.accent
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
+  readonly property color warning: (Commons.Color.warning !== undefined && Commons.Color.warning !== null) ? Commons.Color.warning : Commons.Color.accent
+  readonly property color textSecondary: Util.alpha(foreground, 0.85)
+  readonly property color textTertiary: Util.alpha(foreground, 0.65)
+  readonly property color subtleFill: Util.alpha(foreground, 0.06)
+  readonly property color hoverFill: bar ? Style.hoverFillFor(bar.foreground, Commons.Color.accent) : Util.alpha(foreground, 0.08)
+  readonly property color selectedFill: bar ? Style.selectedFillFor(bar.foreground, Commons.Color.accent) : Util.alpha(accent, 0.16)
+  readonly property string fontFamily: (bar && bar.fontFamily) || Style.font.family
+
+  implicitWidth: root.vertical ? root.barSize : button.implicitWidth
   implicitHeight: button.implicitHeight
 
   // Fail closed: until a valid report arrives the widget says so, never "secure"
@@ -35,27 +51,70 @@ Panel {
   property int selectedIndex: 0
   property bool cursorActive: false
 
-  readonly property string manifestPath: Qt.resolvedUrl("manifest.json").toString().replace(/^file:\/\//, "")
-  readonly property string manifestFallbackPath: Quickshell.env("HOME") ? Quickshell.env("HOME") + "/.config/omarchy/plugins/ozdil.security-sentinel/manifest.json" : ""
+  readonly property int issueCount: {
+    var count = 0
+    if (!root.modules) return 0
+    for (var i = 0; i < root.modules.length; i++) {
+      var st = root.modules[i] ? String(root.modules[i].status || "") : ""
+      if (st === "ALERT" || st === "WARNING") count++
+    }
+    return count
+  }
+
+  readonly property string badgeText: root.vertical ? "" : (root.issueCount > 0 ? String(root.issueCount) : "")
+  readonly property bool badgeShown: badgeText !== ""
+  readonly property bool needsAttention: root.threatLevel === "CRITICAL" || root.engineDown || root.threatLevel === "ELEVATED"
+  readonly property color barIconColor: (root.threatLevel === "CRITICAL" || root.engineDown)
+    ? root.urgent
+    : (root.threatLevel === "ELEVATED" ? root.warning : root.barForeground)
+
+  readonly property string configDir: {
+    var xdg = Quickshell.env("XDG_CONFIG_HOME") || ""
+    if (xdg.indexOf("/") === 0) return xdg
+    var home = Quickshell.env("HOME") || ""
+    return home.indexOf("/") === 0 ? home + "/.config" : ""
+  }
+
+  readonly property string manifestPath: {
+    var p = Qt.resolvedUrl("manifest.json").toString().replace(/^file:\/\//, "")
+    try { return decodeURIComponent(p) } catch (e) { return p }
+  }
+  readonly property string manifestFallbackPath: root.configDir !== ""
+    ? root.configDir + "/omarchy/plugins/ozdil.security-sentinel/manifest.json"
+    : ""
 
   property string pluginName: "Security Sentinel"
-  property string pluginVersion: "1.5.0"
+  property string pluginVersion: "1.6.0"
   property string pluginDescription: "Unified cyber security sentinel for Omarchy Linux: BadUSB hardware guard, kernel integrity auditor, and zero-trust privacy monitor."
-  property string pluginAuthor: "Ozan Özdil"
+  property string pluginAuthor: "Ozan Özdil (ozdil)"
   property string pluginLicense: "MIT"
-  property bool pluginVerified: true
+  property bool pluginVerified: false
+
+  readonly property string repoUrl: "https://github.com/ozdil/omarchy-security-sentinel"
+  readonly property string coffeeUrl: "https://buymeacoffee.com/ozdil"
+
+  function safeOpenUrl(rawUrl) {
+    if (typeof rawUrl !== "string") return false
+    var url = rawUrl.trim()
+    if (/[\s\x00-\x1f\x7f-\x9f\xa0\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff\\]/.test(url)) return false
+    if (!/^https:\/\/[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::\d{1,5})?(?:[/?#].*)?$/i.test(url)) return false
+    Qt.openUrlExternally(url)
+    root.close()
+    return true
+  }
 
   function loadManifest(rawJson) {
     try {
       if (!rawJson || String(rawJson).trim() === "") return
       var parsed = JSON.parse(rawJson)
-      if (parsed.name) root.pluginName = parsed.name
-      if (parsed.version) root.pluginVersion = parsed.version
-      if (parsed.description) root.pluginDescription = parsed.description
-      if (parsed.author) root.pluginAuthor = parsed.author
-      if (parsed.license) root.pluginLicense = parsed.license
-      if (parsed.verified !== undefined) root.pluginVerified = Boolean(parsed.verified)
-    } catch(e) {}
+      if (!parsed || typeof parsed !== "object") return
+      if (typeof parsed.name === "string" && parsed.name.trim() !== "") root.pluginName = parsed.name
+      if (typeof parsed.version === "string" && parsed.version.trim() !== "") root.pluginVersion = parsed.version
+      if (typeof parsed.description === "string" && parsed.description.trim() !== "") root.pluginDescription = parsed.description
+      if (typeof parsed.author === "string" && parsed.author.trim() !== "") root.pluginAuthor = parsed.author
+      if (typeof parsed.license === "string" && parsed.license.trim() !== "") root.pluginLicense = parsed.license
+      root.pluginVerified = parsed.verified === true
+    } catch (e) {}
   }
 
   FileView {
@@ -66,7 +125,7 @@ Panel {
     printErrors: false
     onLoaded: root.loadManifest(text())
     onLoadFailed: {
-      manifestFallbackWatcher.reload()
+      if (root.manifestFallbackPath !== "") manifestFallbackWatcher.reload()
     }
     onFileChanged: reload()
   }
@@ -83,8 +142,27 @@ Panel {
 
   onOpenedChanged: {
     if (opened) {
+      showAboutModal = false
       selectedIndex = 0
       cursorActive = false
+      if (panelFlick) panelFlick.contentY = 0
+      root.refresh()
+      Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+    }
+  }
+
+  function ensureCursorVisible() {
+    if (!panelFlick || !cursorActive) return
+    var item = moduleRepeater.itemAt(selectedIndex)
+    if (!item) return
+    var pt = item.mapToItem(bodyColumn, 0, 0)
+    var top = pt.y
+    var bottom = top + item.height
+    if (top < panelFlick.contentY) {
+      panelFlick.contentY = Math.max(0, top)
+    } else if (bottom > panelFlick.contentY + panelFlick.height) {
+      var maxY = Math.max(0, panelFlick.contentHeight - panelFlick.height)
+      panelFlick.contentY = Math.min(maxY, bottom - panelFlick.height)
     }
   }
 
@@ -92,6 +170,7 @@ Panel {
     if (!cursorActive) {
       cursorActive = true
       selectedIndex = 0
+      Qt.callLater(root.ensureCursorVisible)
       return
     }
     var len = root.modules ? root.modules.length : 0
@@ -100,6 +179,7 @@ Panel {
     if (next < 0) next = 0
     if (next >= len) next = len - 1
     selectedIndex = next
+    Qt.callLater(root.ensureCursorVisible)
   }
 
   function activateSelected() {
@@ -115,14 +195,9 @@ Panel {
     }
   }
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color dim: Qt.darker(foreground, 1.45)
-  readonly property color accent: Color.accent
-  readonly property color urgent: Color.urgent
-  readonly property string fontFamily: (bar && bar.fontFamily) ? bar.fontFamily : ((typeof Style !== "undefined" && Style.font && Style.font.family) ? Style.font.family : "JetBrainsMono Nerd Font, JetBrains Mono, monospace")
-
   function resolveEnginePath() {
-    return Qt.resolvedUrl("sentinel-engine").toString().replace(/^file:\/\//, "")
+    var p = Qt.resolvedUrl("sentinel-engine").toString().replace(/^file:\/\//, "")
+    try { return decodeURIComponent(p) } catch (e) { return p }
   }
 
   // Actions share one Process; queue them so a second click while the first
@@ -143,7 +218,10 @@ Panel {
 
   // The engine daemon keeps this report fresh (and reacts to USB hot-plug
   // within a second); a full --json scan only runs when the cache is stale.
-  readonly property string runtimeDir: Quickshell.env("XDG_RUNTIME_DIR") || ""
+  readonly property string runtimeDir: {
+    var rd = Quickshell.env("XDG_RUNTIME_DIR") || ""
+    return rd.indexOf("/") === 0 ? rd : ""
+  }
   readonly property string reportCachePath: runtimeDir !== "" ? runtimeDir + "/omarchy-security-sentinel/report.json" : ""
   readonly property int reportMaxAgeSec: 60
 
@@ -165,7 +243,7 @@ Panel {
         return null
       }
       return d
-    } catch(e) {
+    } catch (e) {
       root.markEngineError("Report is not valid JSON")
       return null
     }
@@ -390,19 +468,28 @@ Panel {
   }
 
   IpcHandler {
-    target: "ozdil.security-sentinel"
-    function open() { root.open() }
-    function close() { root.close() }
-    function toggle() { root.toggle() }
-    function refresh() { root.scanNow() }
-    function toggleGhostMac() { root.toggleGhostMac() }
-    function toggleDns() { root.toggleDns() }
-    function expand(id: string) { root.toggleExpand(id) }
+    target: root.ipcTarget
+    function open(): void { root.open() }
+    function close(): void { root.close() }
+    function show(): void { root.open() }
+    function hide(): void { root.close() }
+    function toggle(): void { root.toggle() }
+    function refresh(): void { root.scanNow() }
+    function toggleGhostMac(): void { root.toggleGhostMac() }
+    function toggleDns(): void { root.toggleDns() }
+    function toggleUsbArmor(): void { root.toggleUsbArmor() }
+    function expand(id: string): void { root.toggleExpand(id) }
   }
 
   Process {
     id: pickFileProc
     command: ["zenity", "--file-selection", "--multiple", "--separator=\n", "--file-filter=Images | *.jpg *.jpeg *.png *.JPG *.JPEG *.PNG", "--title=OpSec: Select Images to Scrub EXIF"]
+    onExited: function(code) {
+      // Exit code 1 means user cancelled the picker
+      if (code !== 0 && code !== 1) {
+        root.actionError = "File picker failed (is zenity installed?)"
+      }
+    }
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
@@ -434,8 +521,6 @@ Panel {
       }
     }
   }
-
-
 
   // Single instance per session (flock); a second panel's copy exits at once.
   // It dies with the shell via PR_SET_PDEATHSIG.
@@ -473,6 +558,7 @@ Panel {
       root.finishToggle("dns", code)
     }
   }
+
   Process {
     id: toggleUsbArmorProc
     command: [root.resolveEnginePath(), "--toggle-usb-armor"]
@@ -480,7 +566,6 @@ Panel {
       root.finishToggle("badusb", code)
     }
   }
-
 
   Process {
     id: trustUsbProc
@@ -495,6 +580,7 @@ Panel {
     id: resetCanariesProc
     command: [root.resolveEnginePath(), "--reset-canaries"]
     onExited: function(code) {
+      root.actionError = code !== 0 ? "Reset canaries failed" : ""
       root.scanNow()
     }
   }
@@ -504,12 +590,18 @@ Panel {
     // Kernel actions print an InterventionResult and exit 1 when it failed
     // (cancelled prompt, immune process, PID reused); show its message
     property string output: ""
+    property string errorOutput: ""
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: actionProc.output = String(text || "")
     }
+    stderr: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: actionProc.errorOutput = String(text || "")
+    }
     onStarted: {
       actionProc.output = ""
+      actionProc.errorOutput = ""
       root.actionError = ""
     }
     onExited: function(code) {
@@ -518,7 +610,10 @@ Panel {
         try {
           var r = JSON.parse(actionProc.output.slice(0, 16384))
           if (r && r.message) msg = String(r.message)
-        } catch(e) {}
+        } catch (e) {
+          var errText = actionProc.errorOutput.trim().slice(0, 512)
+          if (errText !== "") msg = errText
+        }
         root.actionError = msg
       }
       root.scanNow()
@@ -535,32 +630,59 @@ Panel {
   }
 
   Component.onDestruction: {
+    disarmTimer.stop()
     if (stateProc.running) stateProc.running = false
     if (daemonProc.running) daemonProc.running = false
     if (toggleGhostProc.running) toggleGhostProc.running = false
     if (toggleDnsProc.running) toggleDnsProc.running = false
+    if (toggleUsbArmorProc.running) toggleUsbArmorProc.running = false
     if (trustUsbProc.running) trustUsbProc.running = false
     if (resetCanariesProc.running) resetCanariesProc.running = false
     if (actionProc.running) actionProc.running = false
     if (pickFileProc.running) pickFileProc.running = false
   }
 
-  BarIconButton {
+  WidgetButton {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: ""
-    foreground: {
-      if (root.threatLevel === "CRITICAL" || root.engineDown) {
-        return root.urgent
-      } else {
-        return root.bar ? root.bar.foreground : root.foreground
-      }
-    }
+    text: root.badgeShown ? ("\u2003 " + root.badgeText) : "\u2003"
+    labelVisible: root.badgeShown
+    fixedWidth: !root.badgeShown && !root.vertical ? (Style.bar.iconSlot || Style.space(28)) : -1
+    active: root.threatLevel === "CRITICAL" || root.engineDown
+    activeColor: root.urgent
     tooltipText: "Security Sentinel Hub\nStatus: " + root.overallStatus + "\nThreat Level: " + root.threatLevel
       + (root.engineError !== "" ? "\n" + root.engineError : "")
-    onPressed: function(b) {
-      root.toggle()
+
+    Text {
+      readonly property real iconPx: Math.round((Style.bar.iconSize || Style.bar.iconFont || 13) * 1.0)
+      x: root.badgeShown ? button.scaledHorizontalMargin : (button.width - width) / 2
+      anchors.verticalCenter: parent.verticalCenter
+      textFormat: Text.PlainText
+      text: ""
+      color: root.barIconColor
+      font.family: root.fontFamily
+      font.pixelSize: iconPx
+    }
+
+    Rectangle {
+      visible: root.vertical && root.needsAttention
+      width: Style.space(5)
+      height: Style.space(5)
+      radius: width / 2
+      anchors.top: parent.top
+      anchors.right: parent.right
+      anchors.topMargin: Style.space(4)
+      anchors.rightMargin: Style.space(4)
+      color: (root.threatLevel === "CRITICAL" || root.engineDown) ? root.urgent : root.warning
+    }
+
+    onPressed: function(btn) {
+      if (btn === Qt.RightButton || btn === Qt.MiddleButton) {
+        root.scanNow()
+      } else {
+        root.toggle()
+      }
     }
   }
 
@@ -572,7 +694,12 @@ Panel {
     open: root.opened
     focusTarget: keyCatcher
     contentWidth: panel.fittedContentWidth(Style.space(500))
-    contentHeight: panel.fittedContentHeight(panelColumn.implicitHeight)
+    contentHeight: panel.fittedContentHeight(
+      root.showAboutModal
+        ? Math.max(Style.space(260), aboutColumn.implicitHeight + Style.space(56))
+        : headerArea.implicitHeight + bodyColumn.implicitHeight + footerArea.implicitHeight + panelLayout.spacing * 2 + Style.space(4),
+      Style.space(620)
+    )
 
     PanelKeyCatcher {
       id: keyCatcher
@@ -585,19 +712,29 @@ Panel {
         }
       }
       onTabRequested: function(direction) { root.switchPanel(direction) }
-      onMoveRequested: function(dx, dy) { root.moveCursor(dy) }
-      onActivateRequested: root.activateSelected()
+      onMoveRequested: function(dx, dy) {
+        if (root.showAboutModal) return
+        root.moveCursor(dy)
+      }
+      onActivateRequested: {
+        if (root.showAboutModal) return
+        root.activateSelected()
+      }
       onTextKey: function(t) {
+        if (t === "a" || t === "A") {
+          root.showAboutModal = !root.showAboutModal
+          return
+        }
+        if (root.showAboutModal) return
         if (t === "r" || t === "R") {
           root.scanNow()
-        } else if (t === "a" || t === "A") {
-          root.showAboutModal = !root.showAboutModal
         }
       }
 
       DropArea {
         id: dropArea
         anchors.fill: parent
+        enabled: !root.showAboutModal
         onEntered: function(drag) {
           if (drag.hasUrls) drag.acceptProposedAction()
         }
@@ -607,8 +744,12 @@ Panel {
             for (var i = 0; i < drop.urls.length; i++) {
               var urlStr = drop.urls[i].toString()
               if (urlStr.indexOf("file://") !== 0) continue
+              var rawPath = urlStr.replace(/^file:\/\//, "").split("?")[0].split("#")[0]
               try {
-                files.push(decodeURIComponent(urlStr.replace(/^file:\/\//, "")))
+                var decoded = decodeURIComponent(rawPath)
+                if (decoded.indexOf("/") === 0 && decoded.indexOf("\0") === -1) {
+                  files.push(decoded)
+                }
               } catch (e) {
                 console.warn("Security Sentinel: skipping undecodable drop URL", urlStr)
               }
@@ -620,317 +761,396 @@ Panel {
         }
       }
 
-      Column {
-        id: panelColumn
-        width: parent.width
-        spacing: Style.space(12)
+      ColumnLayout {
+        id: panelLayout
+        anchors.fill: parent
+        visible: !root.showAboutModal
+        spacing: Style.space(10)
 
-      // ---------- Hero: Shield icon · title/status ----------
-      Item {
-        width: parent.width
-        implicitHeight: Math.max(heroIcon.implicitHeight, heroLabels.implicitHeight)
-
-        Text {
-          id: heroIcon
-          textFormat: Text.PlainText
-          text: ""
-          color: (root.threatLevel === "CRITICAL" || root.engineDown) ? root.urgent : root.foreground
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.display
-          anchors.left: parent.left
-          anchors.verticalCenter: parent.verticalCenter
-        }
-
+        // ---------- Pinned Header: Hero + Error Toast + Separator ----------
         Column {
-          id: heroLabels
-          anchors.left: heroIcon.right
-          anchors.leftMargin: Style.space(14)
-          anchors.right: parent.right
-          anchors.rightMargin: Style.space(8)
-          anchors.verticalCenter: parent.verticalCenter
-          spacing: Style.space(2)
+          id: headerArea
+          Layout.fillWidth: true
+          spacing: Style.space(10)
 
-          RowLayout {
+          Item {
             width: parent.width
-            spacing: Style.space(8)
+            implicitHeight: Math.max(heroIcon.implicitHeight, heroLabels.implicitHeight)
 
             Text {
+              id: heroIcon
               textFormat: Text.PlainText
-              text: "Security Sentinel"
-              color: root.foreground
+              text: ""
+              color: (root.threatLevel === "CRITICAL" || root.engineDown)
+                ? root.urgent
+                : (root.threatLevel === "ELEVATED" ? root.warning : root.foreground)
               font.family: root.fontFamily
-              font.pixelSize: Style.font.title
-              font.bold: true
-              Layout.fillWidth: true
-              elide: Text.ElideRight
+              font.pixelSize: Style.font.display
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
             }
 
-            Button {
-              iconText: "󰋽"
-              tooltipText: "About & Imprint"
-              foreground: root.foreground
-              accent: root.accent
-              fontFamily: root.fontFamily
-              fontSize: Style.font.caption
-              bordered: true
-              onClicked: root.showAboutModal = !root.showAboutModal
+            Column {
+              id: heroLabels
+              anchors.left: heroIcon.right
+              anchors.leftMargin: Style.space(14)
+              anchors.right: parent.right
+              anchors.rightMargin: Style.space(4)
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(2)
+
+              RowLayout {
+                width: parent.width
+                spacing: Style.space(8)
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: root.pluginName
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.title
+                  font.bold: true
+                  Layout.fillWidth: true
+                  Layout.minimumWidth: 0
+                  elide: Text.ElideRight
+                }
+
+                Button {
+                  iconText: "󰋽"
+                  tooltipText: "About & Imprint"
+                  foreground: root.foreground
+                  accent: root.accent
+                  fontFamily: root.fontFamily
+                  fontSize: Style.font.caption
+                  bordered: true
+                  onClicked: root.showAboutModal = true
+                }
+              }
+
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: root.overallStatus.toUpperCase()
+                color: (root.threatLevel === "CRITICAL" || root.engineDown)
+                  ? root.urgent
+                  : (root.threatLevel === "ELEVATED" ? root.warning : root.textTertiary)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                font.letterSpacing: 1.2
+                elide: Text.ElideRight
+              }
+
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: "threat " + root.threatLevel.toLowerCase() + " · " + root.activeCount + " modules"
+                color: root.textTertiary
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption - 1
+                elide: Text.ElideRight
+              }
             }
           }
 
-          Text {
-            textFormat: Text.PlainText
-            text: root.overallStatus.toUpperCase()
-            color: (root.threatLevel === "CRITICAL" || root.engineDown) ? root.urgent : root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            font.bold: true
-            font.letterSpacing: 1.2
-          }
-
-          Text {
-            textFormat: Text.PlainText
-            text: "threat " + root.threatLevel.toLowerCase() + " · " + root.activeCount + " modules"
-            color: root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption - 1
-          }
-
-          Text {
+          BorderSurface {
             visible: root.engineError !== "" || root.actionError !== ""
             width: parent.width
-            textFormat: Text.PlainText
-            text: root.actionError !== "" ? root.actionError : root.engineError
-            color: root.urgent
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption - 1
-            wrapMode: Text.WordWrap
+            radius: Style.cornerRadius
+            color: root.subtleFill
+            borderSpec: Border.flat(root.urgent, 1)
+            implicitHeight: feedbackText.implicitHeight + Style.space(10)
+
+            Text {
+              id: feedbackText
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.leftMargin: Style.space(8)
+              anchors.rightMargin: Style.space(8)
+              textFormat: Text.PlainText
+              wrapMode: Text.WordWrap
+              text: root.actionError !== "" ? root.actionError : root.engineError
+              color: root.urgent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption - 1
+            }
+          }
+
+          // ---------- Drop Banner (Visible on Drag) ----------
+          Rectangle {
+            visible: dropArea.containsDrag
+            width: parent.width
+            height: Style.space(42)
+            radius: Style.cornerRadius
+            color: root.selectedFill
+            border.color: root.accent
+            border.width: 1
+
+            Text {
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.leftMargin: Style.space(10)
+              anchors.rightMargin: Style.space(10)
+              horizontalAlignment: Text.AlignHCenter
+              textFormat: Text.PlainText
+              text: "  Drop images here to strip EXIF & metadata"
+              color: root.accent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              font.bold: true
+              elide: Text.ElideRight
+            }
+          }
+
+          PanelSeparator {
+            width: parent.width
+            foreground: root.foreground
           }
         }
-      }
 
-      // ---------- Drop Banner (Visible on Drag) ----------
-      Rectangle {
-        visible: dropArea.containsDrag
-        width: parent.width
-        height: Style.space(42)
-        radius: Style.cornerRadius > 0 ? Style.space(6) : 0
-        color: Style.selectedFillFor(root.foreground, root.accent)
-        border.color: root.accent
-        border.width: 1
+        // ---------- Scrollable Subsystems Body ----------
+        Flickable {
+          id: panelFlick
+          Layout.fillWidth: true
+          Layout.fillHeight: true
+          contentWidth: width
+          contentHeight: bodyColumn.implicitHeight
+          clip: true
+          boundsBehavior: Flickable.StopAtBounds
+          flickableDirection: Flickable.VerticalFlick
+          interactive: contentHeight > height
+          QQC.ScrollBar.vertical: QQC.ScrollBar { policy: QQC.ScrollBar.AsNeeded }
 
-        RowLayout {
-          anchors.centerIn: parent
-          spacing: Style.space(8)
+          Column {
+            id: bodyColumn
+            width: panelFlick.width
+            spacing: Style.space(6)
 
-          Text {
-            textFormat: Text.PlainText
-            text: "  Drop images here to strip EXIF & metadata"
-            color: root.accent
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.bodySmall
-            font.bold: true
-          }
-        }
-      }
+            PanelSectionHeader {
+              text: "SUBSYSTEMS"
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+            }
 
-      // ---------- Subsystems Section ----------
-      PanelSeparator {
-        foreground: root.foreground
-      }
-
-      Column {
-        width: parent.width
-        spacing: Style.space(6)
-
-        PanelSectionHeader {
-          text: "SUBSYSTEMS"
-          foreground: root.foreground
-          fontFamily: root.fontFamily
-        }
-
-        Column {
-          width: parent.width
-          spacing: Style.space(6)
-
-          Repeater {
-            model: root.modules
-            delegate: Rectangle {
-              id: rowDelegate
+            // Empty / loading / error state
+            BorderSurface {
+              visible: !root.modules || root.modules.length === 0
               width: parent.width
-              implicitHeight: contentCol.implicitHeight + Style.space(16)
-              radius: Style.cornerRadius > 0 ? Style.space(6) : 0
-
-              readonly property var modData: modelData
-              readonly property string modId: modData ? String(modData.id || "") : ""
-              readonly property string modStatus: modData ? String(modData.status || "") : ""
-              readonly property var modItems: modData && modData.items ? modData.items : []
-              readonly property bool isToggleable: modData ? Boolean(modData.is_toggleable) : false
-              readonly property bool isAlert: modStatus === "ALERT"
-              readonly property bool isWarning: modStatus === "WARNING"
-              readonly property bool isExpanded: root.expandedId === modId
-
-              readonly property bool isKeyboardFocused: root.cursorActive && (index === root.selectedIndex)
-
-              // Flat list: only the focused or open row gets a frame; alerts are
-              // carried by the urgent colour of the icon, summary and status text.
-              color: (isExpanded || isKeyboardFocused) ? Style.selectedFillFor(root.foreground, root.accent) : "transparent"
-              border.color: (isExpanded || isKeyboardFocused) ? root.accent : "transparent"
-              border.width: 1
+              radius: Style.cornerRadius
+              color: root.subtleFill
+              borderSpec: Border.flat(root.engineDown ? root.urgent : root.accent, 1)
+              implicitHeight: emptyCol.implicitHeight + Style.space(16)
 
               Column {
-                id: contentCol
+                id: emptyCol
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
-                anchors.leftMargin: Style.space(12)
-                anchors.rightMargin: Style.space(12)
-                spacing: Style.space(8)
+                anchors.leftMargin: Style.space(10)
+                anchors.rightMargin: Style.space(10)
+                spacing: Style.space(6)
 
-                // Header Row (Clickable)
-                Item {
+                Text {
                   width: parent.width
-                  height: headerRow.implicitHeight
-
-                  // Background click area for left portion (title/icon)
-                  MouseArea {
-                    anchors.left: parent.left
-                    anchors.top: parent.top
-                    anchors.bottom: parent.bottom
-                    width: Math.max(0, parent.width - (rowDelegate.isToggleable ? Style.space(110) : Style.space(50)))
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: root.toggleExpand(rowDelegate.modId)
-                  }
-
-                  RowLayout {
-                    id: headerRow
-                    anchors.fill: parent
-                    spacing: Style.space(10)
-
-                    // Module Icon
-                    Text {
-                      textFormat: Text.PlainText
-                      text: root.moduleIcon(rowDelegate.modId)
-                      color: rowDelegate.isAlert ? root.urgent : root.foreground
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.title
-                      Layout.alignment: Qt.AlignVCenter
-                    }
-
-                    // Title & Summary Column
-                    ColumnLayout {
-                      Layout.fillWidth: true
-                      Layout.preferredWidth: 0
-                      spacing: Style.space(2)
-
-                      Text {
-                        Layout.fillWidth: true
-                        textFormat: Text.PlainText
-                        text: rowDelegate.modData ? String(rowDelegate.modData.name) : "--"
-                        color: root.foreground
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.bodySmall
-                        font.bold: true
-                        elide: Text.ElideRight
-                      }
-
-                      Text {
-                        Layout.fillWidth: true
-                        textFormat: Text.PlainText
-                        text: rowDelegate.modData ? String(rowDelegate.modData.summary) : "--"
-                        color: rowDelegate.isAlert ? root.urgent : root.dim
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.caption
-                        elide: Text.ElideRight
-                      }
-                    }
-
-                    // Interactive Control / Status Indicator
-                    Loader {
-                      id: headerLoader
-                      Layout.alignment: Qt.AlignVCenter
-                      // Actions live in the expanded row and Quick Actions; the
-                      // header only shows the switch or the verdict.
-                      sourceComponent: rowDelegate.isToggleable ? toggleComp : badgeComp
-                    }
-
-                    // Expand / Collapse Chevron Indicator
-                    Item {
-                      Layout.alignment: Qt.AlignVCenter
-                      implicitWidth: chevronText.implicitWidth + Style.space(8)
-                      implicitHeight: chevronText.implicitHeight
-
-                      Text {
-                        id: chevronText
-                        anchors.centerIn: parent
-                        textFormat: Text.PlainText
-                        text: rowDelegate.isExpanded ? "" : ""
-                        color: rowDelegate.isExpanded ? root.accent : Qt.darker(root.foreground, 1.7)
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.bodySmall
-                      }
-
-                      MouseArea {
-                        anchors.fill: parent
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: root.toggleExpand(rowDelegate.modId)
-                      }
-                    }
-                  }
+                  textFormat: Text.PlainText
+                  text: root.engineError !== "" ? root.engineError : "Loading security subsystems..."
+                  color: root.textSecondary
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.WordWrap
                 }
 
-                // Expanded Details Container
+                Button {
+                  text: "Retry Scan"
+                  iconText: ""
+                  bordered: true
+                  foreground: root.foreground
+                  accent: root.accent
+                  fontFamily: root.fontFamily
+                  fontSize: Style.font.caption
+                  onClicked: root.scanNow()
+                }
+              }
+            }
+
+            Repeater {
+              id: moduleRepeater
+              model: root.modules
+              delegate: Rectangle {
+                id: rowDelegate
+                width: bodyColumn.width
+                implicitHeight: contentCol.implicitHeight + Style.space(16)
+                radius: Style.cornerRadius
+                clip: true
+
+                readonly property var modData: modelData
+                readonly property string modId: modData ? String(modData.id || "") : ""
+                readonly property string modStatus: modData ? String(modData.status || "") : ""
+                readonly property var modItems: modData && modData.items ? modData.items : []
+                readonly property bool isToggleable: modData ? Boolean(modData.is_toggleable) : false
+                readonly property bool isAlert: modStatus === "ALERT"
+                readonly property bool isWarning: modStatus === "WARNING"
+                readonly property bool isExpanded: root.expandedId === modId
+                readonly property bool isKeyboardFocused: root.cursorActive && (index === root.selectedIndex)
+
+                color: (isExpanded || isKeyboardFocused)
+                  ? root.selectedFill
+                  : (rowMouse.containsMouse ? root.hoverFill : "transparent")
+                border.color: (isExpanded || isKeyboardFocused) ? root.accent : "transparent"
+                border.width: 1
+
                 Column {
-                  visible: rowDelegate.isExpanded
-                  width: parent.width
-                  spacing: Style.space(6)
+                  id: contentCol
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  anchors.leftMargin: Style.space(12)
+                  anchors.rightMargin: Style.space(12)
+                  spacing: Style.space(8)
 
-                  // Subtle Divider
-                  Rectangle {
+                  // Header Row (Clickable)
+                  Item {
                     width: parent.width
-                    height: 1
-                    color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.12)
-                  }
+                    height: headerRow.implicitHeight
 
-                  // Subsystem Details List
-                  Repeater {
-                    model: rowDelegate.modItems
-                    delegate: RowLayout {
-                      width: parent.width
-                      spacing: Style.space(6)
+                    MouseArea {
+                      id: rowMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: root.toggleExpand(rowDelegate.modId)
+                    }
 
+                    RowLayout {
+                      id: headerRow
+                      anchors.fill: parent
+                      spacing: Style.space(10)
+
+                      // Module Icon
                       Text {
                         textFormat: Text.PlainText
-                        text: "·"
-                        color: root.dim
+                        text: root.moduleIcon(rowDelegate.modId)
+                        color: rowDelegate.isAlert
+                          ? root.urgent
+                          : (rowDelegate.isWarning ? root.warning : root.foreground)
                         font.family: root.fontFamily
-                        font.pixelSize: Style.font.caption
-                        Layout.alignment: Qt.AlignTop
+                        font.pixelSize: Style.font.title
+                        Layout.alignment: Qt.AlignVCenter
                       }
 
-                      Text {
+                      // Title & Summary Column
+                      ColumnLayout {
                         Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        spacing: Style.space(2)
+
+                        Text {
+                          Layout.fillWidth: true
+                          textFormat: Text.PlainText
+                          text: rowDelegate.modData ? String(rowDelegate.modData.name || "--") : "--"
+                          color: root.foreground
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.bodySmall
+                          font.bold: true
+                          elide: Text.ElideRight
+                        }
+
+                        Text {
+                          Layout.fillWidth: true
+                          textFormat: Text.PlainText
+                          text: rowDelegate.modData ? String(rowDelegate.modData.summary || "--") : "--"
+                          color: rowDelegate.isAlert
+                            ? root.urgent
+                            : (rowDelegate.isWarning ? root.warning : root.textTertiary)
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.caption
+                          elide: Text.ElideRight
+                        }
+                      }
+
+                      // Interactive Control / Status Indicator
+                      Loader {
+                        id: headerLoader
+                        z: 1
+                        Layout.alignment: Qt.AlignVCenter
+                        sourceComponent: rowDelegate.isToggleable ? toggleComp : badgeComp
+                      }
+
+                      // Expand / Collapse Chevron Indicator
+                      Text {
+                        Layout.alignment: Qt.AlignVCenter
                         textFormat: Text.PlainText
-                        text: String(modelData)
-                        color: Qt.darker(root.foreground, 1.25)
+                        text: rowDelegate.isExpanded ? "" : ""
+                        color: rowDelegate.isExpanded ? root.accent : root.textTertiary
                         font.family: root.fontFamily
-                        font.pixelSize: Style.font.caption
-                        wrapMode: Text.WrapAnywhere
+                        font.pixelSize: Style.font.bodySmall
                       }
                     }
                   }
 
-                  // Contextual In-Card Actions
-                  Item {
-                    visible: rowDelegate.modId === "badusb" || rowDelegate.modId === "tripwire" || (rowDelegate.modId === "ai_behavior" && root.aiAnomalies.length > 0)
+                  // Expanded Details Container
+                  Column {
+                    visible: rowDelegate.isExpanded
                     width: parent.width
-                    height: (visible ? Style.space(32) : 0)
+                    spacing: Style.space(6)
 
+                    Rectangle {
+                      width: parent.width
+                      height: 1
+                      color: root.subtleFill
+                    }
+
+                    Text {
+                      visible: rowDelegate.modItems.length === 0
+                      width: parent.width
+                      textFormat: Text.PlainText
+                      text: "No additional details."
+                      color: root.textTertiary
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                    }
+
+                    Repeater {
+                      model: rowDelegate.modItems
+                      delegate: RowLayout {
+                        width: parent.width
+                        spacing: Style.space(6)
+
+                        Text {
+                          textFormat: Text.PlainText
+                          text: "·"
+                          color: root.textTertiary
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.caption
+                          Layout.alignment: Qt.AlignTop
+                        }
+
+                        Text {
+                          Layout.fillWidth: true
+                          Layout.minimumWidth: 0
+                          textFormat: Text.PlainText
+                          text: String(modelData)
+                          color: root.textSecondary
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.caption
+                          wrapMode: Text.WrapAnywhere
+                        }
+                      }
+                    }
+
+                    // Contextual In-Card Actions
                     RowLayout {
-                      anchors.fill: parent
+                      visible: rowDelegate.modId === "badusb"
+                        || rowDelegate.modId === "tripwire"
+                        || (rowDelegate.modId === "ai_behavior" && root.aiAnomalies.length > 0)
+                      width: parent.width
                       spacing: Style.space(8)
 
                       Button {
                         visible: rowDelegate.modId === "ai_behavior" && root.aiAnomalies.length > 0
+                        Layout.fillWidth: true
                         readonly property var freezeTarget: root.aiAnomalies.length > 0 ? root.aiAnomalies[0] : null
                         readonly property bool freezeArmed: freezeTarget !== null && root.armedAction === "freeze:" + freezeTarget.pid
                         text: !freezeTarget ? "" : (freezeArmed
@@ -976,218 +1196,232 @@ Panel {
                     }
                   }
                 }
-              }
 
-              Component {
-                id: toggleComp
-                ToggleSwitch {
-                  checked: rowDelegate.modData ? Boolean(rowDelegate.modData.toggle_state) : false
-                  busy: (rowDelegate.modId === "ghost_mac" && toggleGhostProc.running)
-                    || (rowDelegate.modId === "dns" && toggleDnsProc.running)
-                    || (rowDelegate.modId === "badusb" && toggleUsbArmorProc.running)
-                  foreground: root.foreground
-                  accent: root.accent
-                  onToggled: {
-                    if (rowDelegate.modId === "ghost_mac") {
-                      root.toggleGhostMac()
-                    } else if (rowDelegate.modId === "badusb") {
-                      root.toggleUsbArmor()
-                    } else if (rowDelegate.modId === "dns") {
-                      root.toggleDns()
+                Component {
+                  id: toggleComp
+                  ToggleSwitch {
+                    checked: rowDelegate.modData ? Boolean(rowDelegate.modData.toggle_state) : false
+                    busy: (rowDelegate.modId === "ghost_mac" && toggleGhostProc.running)
+                      || (rowDelegate.modId === "dns" && toggleDnsProc.running)
+                      || (rowDelegate.modId === "badusb" && toggleUsbArmorProc.running)
+                    foreground: root.foreground
+                    accent: root.accent
+                    onToggled: {
+                      if (rowDelegate.modId === "ghost_mac") {
+                        root.toggleGhostMac()
+                      } else if (rowDelegate.modId === "badusb") {
+                        root.toggleUsbArmor()
+                      } else if (rowDelegate.modId === "dns") {
+                        root.toggleDns()
+                      }
                     }
                   }
                 }
-              }
 
-              Component {
-                id: badgeComp
-                Text {
-                  textFormat: Text.PlainText
-                  text: rowDelegate.modStatus.toLowerCase()
-                  color: (rowDelegate.isAlert || rowDelegate.isWarning) ? root.urgent : root.dim
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                  font.bold: rowDelegate.isAlert
+                Component {
+                  id: badgeComp
+                  Text {
+                    textFormat: Text.PlainText
+                    text: rowDelegate.modStatus.toLowerCase()
+                    color: rowDelegate.isAlert
+                      ? root.urgent
+                      : (rowDelegate.isWarning ? root.warning : root.textTertiary)
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: rowDelegate.isAlert
+                  }
                 }
               }
             }
           }
         }
-      }
 
-      // ---------- Actions Section ----------
-      PanelSeparator {
-        foreground: root.foreground
-      }
+        // ---------- Pinned Quick Actions Footer ----------
+        Column {
+          id: footerArea
+          Layout.fillWidth: true
+          spacing: Style.space(6)
 
-      Column {
-        width: parent.width
-        spacing: Style.space(6)
+          PanelSeparator {
+            width: parent.width
+            foreground: root.foreground
+          }
 
-        PanelSectionHeader {
-          text: "QUICK ACTIONS"
-          foreground: root.foreground
-          fontFamily: root.fontFamily
+          PanelSectionHeader {
+            text: "QUICK ACTIONS"
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+          }
+
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(8)
+
+            Button {
+              Layout.fillWidth: true
+              text: "Scrub File..."
+              iconText: ""
+              foreground: root.foreground
+              accent: root.accent
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              bordered: true
+              onClicked: root.openFilePicker()
+            }
+
+            Button {
+              Layout.fillWidth: true
+              text: "Scrub Downloads"
+              iconText: ""
+              foreground: root.foreground
+              accent: root.accent
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              bordered: true
+              onClicked: root.scrubDownloads()
+            }
+
+            Button {
+              Layout.fillWidth: true
+              text: "Audit Now"
+              iconText: ""
+              foreground: root.foreground
+              accent: root.accent
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              bordered: true
+              onClicked: root.scanNow()
+            }
+          }
         }
-
-        RowLayout {
-          width: parent.width
-          spacing: Style.space(8)
-
-          Button {
-            Layout.fillWidth: true
-            text: "Scrub File..."
-            iconText: ""
-            foreground: root.foreground
-            accent: root.accent
-            fontFamily: root.fontFamily
-            bordered: true
-            onClicked: root.openFilePicker()
-          }
-
-          Button {
-            Layout.fillWidth: true
-            text: "Scrub Downloads"
-            iconText: ""
-            foreground: root.foreground
-            accent: root.accent
-            fontFamily: root.fontFamily
-            bordered: true
-            onClicked: root.scrubDownloads()
-          }
-
-          Button {
-            Layout.fillWidth: true
-            text: "Audit Now"
-            iconText: ""
-            foreground: root.foreground
-            accent: root.accent
-            fontFamily: root.fontFamily
-            bordered: true
-            onClicked: root.scanNow()
-          }
-        }
-      }
-    }
-
-    // About & Imprint Modal Overlay
-    Rectangle {
-      id: aboutOverlay
-      anchors.fill: parent
-      visible: root.showAboutModal
-      color: Qt.rgba(0, 0, 0, 0.6)
-      z: 99
-
-      MouseArea {
-        anchors.fill: parent
-        // Block underlying clicks; clicking the dimmed area closes the dialog
-        onClicked: root.showAboutModal = false
       }
 
-      // Opaque card: the overlay alone let the module list show through and the
-      // header row overflowed it on narrow panels.
+      // ---------- About & Imprint Modal Overlay ----------
       Rectangle {
-        id: aboutCard
-        anchors.centerIn: parent
-        width: parent.width - Style.space(32)
-        height: aboutColumn.implicitHeight + Style.space(32)
-        color: Color.popups.background
-        border.color: root.dim
-        border.width: 1
+        id: aboutOverlay
+        anchors.fill: parent
+        visible: root.showAboutModal
+        color: Util.alpha(Commons.Color.popups.background, 0.85)
+        z: 99
+        clip: true
 
         MouseArea {
           anchors.fill: parent
-          // Swallow clicks so only the dimmed area outside the card closes it
+          onClicked: root.showAboutModal = false
         }
 
-      Column {
-        id: aboutColumn
-        anchors.centerIn: parent
-        width: parent.width - Style.space(32)
-        spacing: Style.space(12)
+        Rectangle {
+          id: aboutCard
+          anchors.centerIn: parent
+          width: Math.max(0, parent.width - Style.space(24))
+          height: Math.min(Math.max(0, parent.height - Style.space(24)), aboutColumn.implicitHeight + Style.space(32))
+          color: Commons.Color.popups.background
+          border.color: root.textTertiary
+          border.width: 1
+          clip: true
 
-        RowLayout {
-          width: parent.width
-          spacing: Style.space(8)
-
-          Text {
-            id: aboutTitleText
-            Layout.fillWidth: true
-            text: root.pluginName
-            textFormat: Text.PlainText
-            color: root.foreground
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.title
-            font.bold: true
-            elide: Text.ElideRight
+          MouseArea {
+            anchors.fill: parent
           }
 
-          // Verified in the Omarchy plugin marketplace (omacom/omarchy-plugin-marketplace#9531)
-          Text {
-            visible: root.pluginVerified
-            Layout.alignment: Qt.AlignVCenter
-            textFormat: Text.PlainText
-            text: "󰄬 verified"
-            color: root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
+          Flickable {
+            anchors.fill: parent
+            anchors.margins: Style.space(16)
+            contentWidth: width
+            contentHeight: aboutColumn.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            flickableDirection: Flickable.VerticalFlick
+            interactive: contentHeight > height
+            QQC.ScrollBar.vertical: QQC.ScrollBar { policy: QQC.ScrollBar.AsNeeded }
+
+            Column {
+              id: aboutColumn
+              width: parent.width
+              spacing: Style.space(12)
+
+              RowLayout {
+                width: parent.width
+                spacing: Style.space(8)
+
+                Text {
+                  Layout.fillWidth: true
+                  Layout.minimumWidth: 0
+                  text: root.pluginName
+                  textFormat: Text.PlainText
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.title
+                  font.bold: true
+                  elide: Text.ElideRight
+                }
+
+                Text {
+                  visible: root.pluginVerified
+                  Layout.alignment: Qt.AlignVCenter
+                  textFormat: Text.PlainText
+                  text: "󰄬 verified"
+                  color: root.accent
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+
+                Button {
+                  Layout.alignment: Qt.AlignVCenter
+                  text: "✕"
+                  tooltipText: "Close"
+                  bordered: true
+                  foreground: root.foreground
+                  accent: root.accent
+                  fontFamily: root.fontFamily
+                  fontSize: Style.font.caption
+                  onClicked: root.showAboutModal = false
+                }
+              }
+
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: "Version: " + root.pluginVersion + "\nDeveloper: " + root.pluginAuthor + "\nLicense: " + root.pluginLicense + "\n\n" + root.pluginDescription
+                color: root.textSecondary
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                lineHeight: 1.3
+                wrapMode: Text.WordWrap
+              }
+
+              PanelSeparator {
+                width: parent.width
+                foreground: root.foreground
+              }
+
+              Button {
+                width: parent.width
+                text: "Source Code (GitHub)"
+                iconText: "󰊤"
+                bordered: true
+                foreground: root.foreground
+                accent: root.accent
+                fontFamily: root.fontFamily
+                fontSize: Style.font.caption
+                onClicked: root.safeOpenUrl(root.repoUrl)
+              }
+
+              Button {
+                width: parent.width
+                text: "Buy Me a Coffee"
+                iconText: "󰅶"
+                bordered: true
+                foreground: root.foreground
+                accent: root.accent
+                fontFamily: root.fontFamily
+                fontSize: Style.font.caption
+                onClicked: root.safeOpenUrl(root.coffeeUrl)
+              }
+            }
           }
-
-          Button {
-            id: closeAboutBtn
-            Layout.alignment: Qt.AlignVCenter
-            text: "✕"
-            bordered: true
-            foreground: root.foreground
-            fontFamily: root.fontFamily
-            fontSize: Style.font.caption
-            onClicked: root.showAboutModal = false
-          }
-        }
-
-        Text {
-          textFormat: Text.PlainText
-          text: "Sürüm: " + root.pluginVersion + "\nGeliştirici: " + root.pluginAuthor + "\nLisans: " + root.pluginLicense + "\n\n" + root.pluginDescription
-          color: root.foreground
-          opacity: 0.8
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-          lineHeight: 1.3
-          wrapMode: Text.WordWrap
-          width: parent.width
-        }
-
-        PanelSeparator {
-          width: parent.width
-          foreground: root.foreground
-        }
-
-        Button {
-          width: parent.width
-          text: "GitHub / Contact"
-          iconText: "󰊤"
-          bordered: true
-          foreground: root.foreground
-          accent: root.accent
-          fontFamily: root.fontFamily
-          fontSize: Style.font.caption
-          onClicked: Qt.openUrlExternally("https://github.com/ozdil")
-        }
-
-        Button {
-          width: parent.width
-          text: "Buy Me a Coffee"
-          iconText: "󰅶"
-          bordered: true
-          foreground: root.foreground
-          accent: root.accent
-          fontFamily: root.fontFamily
-          fontSize: Style.font.caption
-          onClicked: Qt.openUrlExternally("https://buymeacoffee.com/ozdil")
         }
       }
-      }
-    }
     }
   }
 }

@@ -3,12 +3,15 @@
 use super::*;
 
 pub(crate) fn is_usb_armor_enabled() -> bool {
-    get_state_dir().join("usb_armor.enabled").exists()
+    fs::symlink_metadata(get_state_dir().join("usb_armor.enabled")).is_ok()
 }
 
 pub(crate) fn toggle_usb_armor() -> Result<bool, String> {
     let flag = get_state_dir().join("usb_armor.enabled");
-    if flag.exists() {
+    if let Ok(meta) = fs::symlink_metadata(&flag) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("USB Armor flag path is not a regular file".to_string());
+        }
         fs::remove_file(&flag).map_err(|e| format!("Cannot disable USB Armor: {}", e))?;
         Ok(false)
     } else {
@@ -96,7 +99,8 @@ pub(crate) fn scan_badusb() -> BadUsbScan {
     let mut items = Vec::new();
 
     let trusted_file = get_state_dir().join("trusted_usb.json");
-    let file_existed = trusted_file.exists();
+    // Use symlink_metadata so a dangling symlink counts as an existing (corrupt) baseline
+    let file_existed = fs::symlink_metadata(&trusted_file).is_ok();
     let loaded_stamp = baseline_stamp(&trusted_file);
     // An existing but unreadable/corrupt baseline must not be treated as "trust nothing":
     // with USB Armor on that would de-authorize every device, keyboard and mouse included.
@@ -382,6 +386,11 @@ fn armor_lock(wait: bool) -> Option<fs::File> {
         .custom_flags(O_NOFOLLOW)
         .open(dir.join("usb_armor.lock"))
         .ok()?;
+    let meta = file.metadata().ok()?;
+    // SAFETY: getuid has no preconditions
+    if !meta.is_file() || meta.uid() != unsafe { getuid() } {
+        return None;
+    }
     let op = if wait { LOCK_EX } else { LOCK_EX | LOCK_NB };
     // SAFETY: valid fd owned by `file`, which the caller keeps alive while locked
     (unsafe { flock(file.as_raw_fd(), op) } == 0).then_some(file)

@@ -7,6 +7,7 @@ import "theme"
 
 Item {
     id: root
+    focus: true
 
     // Fail closed: "UNKNOWN" until a report parses, never a green shield
     property string threatLevel: "UNKNOWN"
@@ -22,8 +23,9 @@ Item {
     property string selfIntegrityHash: ""
 
     readonly property string enginePath: {
-        var base = Qt.resolvedUrl(".").toString().replace(/^file:\/\//, "");
-        var parent = base.replace(/\/qml\/?$/, "");
+        var raw = Qt.resolvedUrl(".").toString().replace(/^file:\/\//, "");
+        try { raw = decodeURIComponent(raw); } catch (e) {}
+        var parent = raw.replace(/\/qml\/?$/, "");
         return parent + "/sentinel-engine";
     }
 
@@ -54,7 +56,7 @@ Item {
 
     function itemColor(text) {
         var t = String(text || "");
-        if (t.indexOf("[ALERT") === 0 || t.indexOf("[Critical]") === 0) return Theme.accentDanger;
+        if (t.indexOf("[ALERT") === 0 || t.indexOf("[Critical]") === 0 || t.indexOf("[ERROR") === 0) return Theme.accentDanger;
         if (t.indexOf("[WARNING") === 0 || t.indexOf("[High]") === 0) return Theme.accentWarning;
         return Theme.textMain;
     }
@@ -67,8 +69,27 @@ Item {
         sentinelProc.running = true;
     }
 
+    function selectAdjacentModule(delta) {
+        if (!root.modules || root.modules.length === 0) return;
+        var idx = 0;
+        if (root.selectedModule) {
+            for (var i = 0; i < root.modules.length; i++) {
+                if (root.modules[i].id === root.selectedModule.id) {
+                    idx = i;
+                    break;
+                }
+            }
+        }
+        var next = Math.max(0, Math.min(root.modules.length - 1, idx + delta));
+        root.selectedModule = root.modules[next];
+        modListView.positionViewAtIndex(next, ListView.Contain);
+    }
+
     // Live updates (USB hot-plug, 20 s cycle) come from the engine daemon's cache
-    readonly property string runtimeDir: Quickshell.env("XDG_RUNTIME_DIR") || ""
+    readonly property string runtimeDir: {
+        var rd = Quickshell.env("XDG_RUNTIME_DIR") || "";
+        return rd.indexOf("/") === 0 ? rd : "";
+    }
     readonly property string reportCachePath: runtimeDir !== "" ? runtimeDir + "/omarchy-security-sentinel/report.json" : ""
 
     // Refused whole when oversized instead of cut mid-JSON (which never parsed)
@@ -82,7 +103,7 @@ Item {
             var d = JSON.parse(text);
             if (d && d.modules && d.threat_level) return d;
             root.markEngineError("Report is missing fields");
-        } catch(e) {
+        } catch (e) {
             root.markEngineError("Report is not valid JSON");
         }
         return null;
@@ -106,11 +127,16 @@ Item {
         if (!root.selectedModule && root.modules.length > 0) {
             root.selectedModule = root.modules[0];
         } else if (root.selectedModule) {
+            var found = false;
             for (var i = 0; i < root.modules.length; i++) {
                 if (root.modules[i].id === root.selectedModule.id) {
                     root.selectedModule = root.modules[i];
+                    found = true;
                     break;
                 }
+            }
+            if (!found) {
+                root.selectedModule = root.modules.length > 0 ? root.modules[0] : null;
             }
         }
     }
@@ -176,6 +202,19 @@ Item {
         root.runAction([root.enginePath, "--scrub-downloads"]);
     }
 
+    Keys.onPressed: function(event) {
+        if (event.key === Qt.Key_R) {
+            root.refresh();
+            event.accepted = true;
+        } else if (event.key === Qt.Key_Down || event.key === Qt.Key_J) {
+            root.selectAdjacentModule(1);
+            event.accepted = true;
+        } else if (event.key === Qt.Key_Up || event.key === Qt.Key_K) {
+            root.selectAdjacentModule(-1);
+            event.accepted = true;
+        }
+    }
+
     Process {
         id: sentinelProc
         command: [root.enginePath, "--json"]
@@ -197,14 +236,20 @@ Item {
 
     Process {
         id: actionProc
-        // Failed actions exit 1 with an InterventionResult; show its message
+        // Failed actions exit 1 with an InterventionResult on stdout or a message on stderr
         property string output: ""
+        property string errorOutput: ""
         stdout: StdioCollector {
             waitForEnd: true
             onStreamFinished: actionProc.output = String(text || "")
         }
+        stderr: StdioCollector {
+            waitForEnd: true
+            onStreamFinished: actionProc.errorOutput = String(text || "")
+        }
         onStarted: {
             actionProc.output = "";
+            actionProc.errorOutput = "";
             root.actionError = "";
         }
         onExited: function(code) {
@@ -213,7 +258,10 @@ Item {
                 try {
                     var r = JSON.parse(actionProc.output.slice(0, 16384));
                     if (r && r.message) msg = String(r.message);
-                } catch(e) {}
+                } catch (e) {
+                    var errText = actionProc.errorOutput.trim().slice(0, 512);
+                    if (errText !== "") msg = errText;
+                }
                 root.actionError = msg;
             }
             root.refresh();
@@ -250,7 +298,7 @@ Item {
                 root.applyReport(d);
             } else {
                 // Nobody keeps the cache fresh: start our daemon and scan once
-                if (!daemonProc.running) daemonProc.running = true;
+                if (!daemonProc.running && root.reportCachePath !== "") daemonProc.running = true;
                 root.refresh();
             }
         }
@@ -267,6 +315,13 @@ Item {
 
     Component.onCompleted: refresh()
 
+    Component.onDestruction: {
+        disarmTimer.stop();
+        if (sentinelProc.running) sentinelProc.running = false;
+        if (actionProc.running) actionProc.running = false;
+        if (daemonProc.running) daemonProc.running = false;
+    }
+
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: 16
@@ -275,16 +330,21 @@ Item {
         // Header Bar
         Rectangle {
             Layout.fillWidth: true
-            height: 68
+            Layout.minimumHeight: 68
+            implicitHeight: Math.max(68, headerRow.implicitHeight + 20)
             radius: Theme.radiusMd
             color: Theme.bgSurface
             border.color: Theme.border
             border.width: 1
+            clip: true
 
             RowLayout {
+                id: headerRow
                 anchors.fill: parent
                 anchors.leftMargin: 16
                 anchors.rightMargin: 16
+                anchors.topMargin: 10
+                anchors.bottomMargin: 10
                 spacing: 12
 
                 Text {
@@ -296,33 +356,40 @@ Item {
                 }
 
                 ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
                     spacing: 2
+
                     Text {
+                        Layout.fillWidth: true
                         textFormat: Text.PlainText
                         text: "Security Sentinel"
                         font.family: Theme.fontFamily
                         font.pixelSize: 15
                         font.bold: true
                         color: Theme.textMain
+                        elide: Text.ElideRight
                     }
                     Text {
+                        Layout.fillWidth: true
                         textFormat: Text.PlainText
                         visible: root.engineError !== "" || root.actionError !== ""
                         text: root.actionError !== "" ? root.actionError : root.engineError
                         font.family: Theme.fontFamily
                         font.pixelSize: 11
                         color: Theme.accentDanger
+                        elide: Text.ElideRight
                     }
                     Text {
+                        Layout.fillWidth: true
                         textFormat: Text.PlainText
                         text: "integrity " + (root.selfIntegrityHash && root.selfIntegrityHash !== "UNVERIFIED" ? root.selfIntegrityHash.substring(0, 12) : "unverified")
                         font.family: Theme.monoFont
                         font.pixelSize: 11
                         color: Theme.textMuted
+                        elide: Text.ElideRight
                     }
                 }
-
-                Item { Layout.fillWidth: true }
 
                 // Panic Blackout Button
                 Rectangle {
@@ -349,7 +416,7 @@ Item {
                         Text {
                             textFormat: Text.PlainText
                             text: root.networkBlackoutActive
-                                  ? (root.networkBlackoutConfirmed ? "Resume network" : "Resume network (blackout unconfirmed)")
+                                  ? (root.networkBlackoutConfirmed ? "Resume network" : "Resume network (unconfirmed)")
                                   : (root.armedAction === "blackout" ? "Click again to cut all network" : "Panic blackout")
                             font.family: Theme.fontFamily
                             font.pixelSize: 11
@@ -417,11 +484,13 @@ Item {
             // Left Column: 9 Subsystem Modules
             Rectangle {
                 Layout.preferredWidth: 380
+                Layout.minimumWidth: 260
                 Layout.fillHeight: true
                 radius: Theme.radiusMd
                 color: Theme.bgSurface
                 border.color: Theme.border
                 border.width: 1
+                clip: true
 
                 ColumnLayout {
                     anchors.fill: parent
@@ -438,6 +507,17 @@ Item {
                         color: Theme.textMuted
                     }
 
+                    Text {
+                        visible: root.modules.length === 0
+                        Layout.fillWidth: true
+                        textFormat: Text.PlainText
+                        text: root.engineError !== "" ? root.engineError : "Waiting for sentinel-engine..."
+                        font.family: Theme.fontFamily
+                        font.pixelSize: 11
+                        color: Theme.textMuted
+                        wrapMode: Text.WordWrap
+                    }
+
                     ListView {
                         id: modListView
                         Layout.fillWidth: true
@@ -445,17 +525,21 @@ Item {
                         clip: true
                         spacing: 6
                         model: root.modules
+                        boundsBehavior: Flickable.StopAtBounds
 
                         delegate: Rectangle {
                             width: modListView.width
                             height: 48
+                            clip: true
                             readonly property bool selected: root.selectedModule && root.selectedModule.id === modelData.id
-                            color: selected ? Theme.bgCard : "transparent"
+                            color: selected ? Theme.bgCard : (modRowArea.containsMouse ? Theme.bgCardHover : "transparent")
                             border.color: selected ? Theme.accent : "transparent"
                             border.width: 1
 
                             MouseArea {
+                                id: modRowArea
                                 anchors.fill: parent
+                                hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: root.selectedModule = modelData
                             }
@@ -476,6 +560,7 @@ Item {
 
                                 ColumnLayout {
                                     Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
                                     spacing: 2
 
                                     Text {
@@ -521,6 +606,17 @@ Item {
                 color: Theme.bgSurface
                 border.color: Theme.border
                 border.width: 1
+                clip: true
+
+                Text {
+                    anchors.centerIn: parent
+                    visible: root.selectedModule === null
+                    textFormat: Text.PlainText
+                    text: root.modules.length === 0 ? "Waiting for subsystem report..." : "Select a module to inspect details"
+                    font.family: Theme.fontFamily
+                    font.pixelSize: 12
+                    color: Theme.textMuted
+                }
 
                 ColumnLayout {
                     anchors.fill: parent
@@ -535,21 +631,26 @@ Item {
 
                         ColumnLayout {
                             Layout.fillWidth: true
+                            Layout.minimumWidth: 0
                             spacing: 2
                             Text {
+                                Layout.fillWidth: true
                                 textFormat: Text.PlainText
                                 text: root.selectedModule ? root.selectedModule.name : ""
                                 font.family: Theme.fontFamily
                                 font.pixelSize: 15
                                 font.bold: true
                                 color: Theme.textMain
+                                elide: Text.ElideRight
                             }
                             Text {
+                                Layout.fillWidth: true
                                 textFormat: Text.PlainText
                                 text: root.selectedModule ? root.selectedModule.detail : ""
                                 font.family: Theme.fontFamily
                                 font.pixelSize: 11
                                 color: Theme.textMuted
+                                wrapMode: Text.WordWrap
                             }
                         }
 
@@ -559,7 +660,7 @@ Item {
                             implicitWidth: dotBtnRow.implicitWidth + 16
                             radius: Theme.radiusSm
                             visible: root.selectedModule && root.selectedModule.id === "dns"
-                            color: Theme.bgCard
+                            color: dotBtnArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
                             border.color: Theme.border
                             border.width: 1
 
@@ -572,7 +673,9 @@ Item {
                             }
 
                             MouseArea {
+                                id: dotBtnArea
                                 anchors.fill: parent
+                                hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: root.toggleDot()
                             }
@@ -583,7 +686,7 @@ Item {
                             implicitWidth: macBtnRow.implicitWidth + 16
                             radius: Theme.radiusSm
                             visible: root.selectedModule && root.selectedModule.id === "ghost_mac"
-                            color: Theme.bgCard
+                            color: macBtnArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
                             border.color: Theme.border
                             border.width: 1
 
@@ -596,7 +699,9 @@ Item {
                             }
 
                             MouseArea {
+                                id: macBtnArea
                                 anchors.fill: parent
+                                hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: root.toggleGhostMac()
                             }
@@ -607,7 +712,7 @@ Item {
                             implicitWidth: usbArmorBtnRow.implicitWidth + 16
                             radius: Theme.radiusSm
                             visible: root.selectedModule && root.selectedModule.id === "badusb"
-                            color: Theme.bgCard
+                            color: usbArmorBtnArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
                             border.color: root.usbArmorEnabled ? Theme.accent : Theme.border
                             border.width: 1
 
@@ -615,14 +720,14 @@ Item {
                                 id: usbArmorBtnRow
                                 anchors.centerIn: parent
                                 spacing: 6
-                                Text { 
+                                Text {
                                     textFormat: Text.PlainText
                                     text: Theme.iconShield
                                     font.family: Theme.iconFont
                                     font.pixelSize: 11
                                     color: root.usbArmorEnabled ? Theme.accent : Theme.textMuted
                                 }
-                                Text { 
+                                Text {
                                     textFormat: Text.PlainText
                                     text: root.usbArmorEnabled ? "USB Armor on" : "USB Armor off"
                                     font.family: Theme.fontFamily
@@ -632,7 +737,9 @@ Item {
                             }
 
                             MouseArea {
+                                id: usbArmorBtnArea
                                 anchors.fill: parent
+                                hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: root.toggleUsbArmor()
                             }
@@ -643,7 +750,7 @@ Item {
                             implicitWidth: usbBtnRow.implicitWidth + 16
                             radius: Theme.radiusSm
                             visible: root.selectedModule && root.selectedModule.id === "badusb"
-                            color: Theme.bgCard
+                            color: usbBtnArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
                             border.color: Theme.border
                             border.width: 1
 
@@ -656,7 +763,9 @@ Item {
                             }
 
                             MouseArea {
+                                id: usbBtnArea
                                 anchors.fill: parent
+                                hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: root.trustAllUsb()
                             }
@@ -667,7 +776,7 @@ Item {
                             implicitWidth: tripBtnRow.implicitWidth + 16
                             radius: Theme.radiusSm
                             visible: root.selectedModule && root.selectedModule.id === "tripwire"
-                            color: Theme.bgCard
+                            color: tripBtnArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
                             border.color: Theme.border
                             border.width: 1
 
@@ -680,7 +789,9 @@ Item {
                             }
 
                             MouseArea {
+                                id: tripBtnArea
                                 anchors.fill: parent
+                                hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: root.resetCanaries()
                             }
@@ -691,7 +802,7 @@ Item {
                             implicitWidth: opsecBtnRow.implicitWidth + 16
                             radius: Theme.radiusSm
                             visible: root.selectedModule && root.selectedModule.id === "opsec"
-                            color: Theme.bgCard
+                            color: opsecBtnArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
                             border.color: Theme.border
                             border.width: 1
 
@@ -704,7 +815,9 @@ Item {
                             }
 
                             MouseArea {
+                                id: opsecBtnArea
                                 anchors.fill: parent
+                                hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: root.scrubDownloads()
                             }
@@ -742,6 +855,7 @@ Item {
                                 color: Theme.bgCard
                                 border.color: Theme.border
                                 border.width: 1
+                                clip: true
 
                                 RowLayout {
                                     anchors.fill: parent
@@ -749,16 +863,19 @@ Item {
                                     spacing: 10
 
                                     Text {
+                                        Layout.maximumWidth: 240
                                         textFormat: Text.PlainText
                                         text: "PID " + modelData.pid + " • " + (modelData.name || "")
                                         font.family: Theme.monoFont
                                         font.pixelSize: 11
                                         font.bold: true
                                         color: Theme.textMain
+                                        elide: Text.ElideRight
                                     }
 
                                     Text {
                                         Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
                                         textFormat: Text.PlainText
                                         text: modelData.reasons ? modelData.reasons.join(", ") : ""
                                         font.family: Theme.fontFamily
@@ -770,10 +887,10 @@ Item {
                                     // Freeze Action
                                     Rectangle {
                                         height: 26
-                                        implicitWidth: freezeText.implicitWidth + 12
-                                        radius: 3
+                                        implicitWidth: freezeText.implicitWidth + 24
+                                        radius: Theme.radiusSm
                                         color: freezeArea.containsMouse ? Theme.bgCardHover : Theme.bgDark
-                                        border.color: Theme.border
+                                        border.color: root.armedAction === "freeze:" + modelData.pid ? Theme.accentWarning : Theme.border
                                         border.width: 1
 
                                         RowLayout {
@@ -799,10 +916,10 @@ Item {
                                     // Terminate Action
                                     Rectangle {
                                         height: 26
-                                        implicitWidth: termText.implicitWidth + 12
-                                        radius: 3
+                                        implicitWidth: termText.implicitWidth + 24
+                                        radius: Theme.radiusSm
                                         color: termArea.containsMouse ? Theme.bgCardHover : Theme.bgDark
-                                        border.color: Theme.border
+                                        border.color: root.armedAction === "kill:" + modelData.pid ? Theme.accentDanger : Theme.border
                                         border.width: 1
 
                                         RowLayout {
@@ -829,6 +946,16 @@ Item {
                         }
                     }
 
+                    Text {
+                        visible: itemsListView.count === 0
+                        Layout.fillWidth: true
+                        textFormat: Text.PlainText
+                        text: "No items reported for this module."
+                        font.family: Theme.monoFont
+                        font.pixelSize: 11
+                        color: Theme.textMuted
+                    }
+
                     // Module Telemetry Items List
                     ListView {
                         id: itemsListView
@@ -836,6 +963,7 @@ Item {
                         Layout.fillHeight: true
                         clip: true
                         spacing: 6
+                        boundsBehavior: Flickable.StopAtBounds
                         model: (root.selectedModule && root.selectedModule.items) ? root.selectedModule.items : []
 
                         // Plain rows: alerts/warnings are coloured, the rest reads as normal text

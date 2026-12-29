@@ -331,3 +331,38 @@ fn test_cli_process_target_parsing() {
     assert_eq!(parse_process_target("1234:987"), Some((1234, Some(987))));
     assert_eq!(parse_process_target("abc"), None);
 }
+
+#[test]
+fn test_kernel_deauth_usb_rejects_interface_node() {
+    // Interface nodes (e.g. hub interface 1-1:1.0) must be rejected so they cannot bypass hub checks
+    let res = kernel_deauth_usb("1-1:1.0");
+    assert!(!res.success);
+    assert!(res.message.contains("Invalid USB Bus ID"));
+}
+
+#[test]
+fn test_tmpfiles_prefix_is_not_flagged_as_tmp_execution() {
+    let res = BehaviorAnalyzer::evaluate_process(
+        5555,
+        "helper",
+        Some("/tmpfiles/helper"),
+        "/tmpfiles/helper --check",
+    );
+    assert!(res.is_none());
+}
+
+#[test]
+fn test_process_anomaly_sanitizes_control_chars() {
+    let res = BehaviorAnalyzer::evaluate_process(
+        5556,
+        "evil\x1b[31m\n",
+        Some("/tmp/evil"),
+        "/tmp/evil --arg\x1b[2J\r\n",
+    )
+    .expect("executing from /tmp/ must still flag");
+    assert!(!res.name.contains('\x1b'));
+    assert!(!res.name.contains('\n'));
+    assert!(!res.cmdline.contains('\x1b'));
+    assert!(!res.cmdline.contains('\r'));
+    assert!(!res.cmdline.contains('\n'));
+}

@@ -86,9 +86,9 @@ impl BehaviorAnalyzer {
         let lower_exe = exe_path.map(|s| s.to_lowercase()).unwrap_or_default();
 
         // 1. Check if executing from volatile / memory-only / suspicious directories
-        let is_suspicious_location = lower_exe.starts_with("/tmp")
-            || lower_exe.starts_with("/dev/shm")
-            || lower_exe.starts_with("/var/tmp");
+        let is_suspicious_location = lower_exe.starts_with("/tmp/")
+            || lower_exe.starts_with("/dev/shm/")
+            || lower_exe.starts_with("/var/tmp/");
 
         let has_suspicious_script_arg = (lower_cmd.contains("/tmp/")
             || lower_cmd.contains("/dev/shm/"))
@@ -222,8 +222,11 @@ impl BehaviorAnalyzer {
 
         Some(ProcessAnomaly {
             pid,
-            name: name.to_string(),
-            cmdline: truncate_chars(cmdline, MAX_REPORTED_CMDLINE_CHARS),
+            name: sanitize_report_text(name, 64),
+            cmdline: truncate_chars(
+                &sanitize_report_text(cmdline, MAX_REPORTED_CMDLINE_CHARS + 1),
+                MAX_REPORTED_CMDLINE_CHARS,
+            ),
             score: clamped_score,
             severity,
             reasons,
@@ -377,8 +380,11 @@ pub fn analyze_all_processes() -> Vec<ProcessAnomaly> {
             if oversized {
                 let a = found.get_or_insert_with(|| ProcessAnomaly {
                     pid,
-                    name: proc_name.clone(),
-                    cmdline: truncate_chars(&cmdline, MAX_REPORTED_CMDLINE_CHARS),
+                    name: sanitize_report_text(&proc_name, 64),
+                    cmdline: truncate_chars(
+                        &sanitize_report_text(&cmdline, MAX_REPORTED_CMDLINE_CHARS + 1),
+                        MAX_REPORTED_CMDLINE_CHARS,
+                    ),
                     score: 0,
                     severity: AnomalySeverity::Low,
                     reasons: Vec::new(),
@@ -417,6 +423,13 @@ pub fn analyze_socket_anomalies(
     }
     results.sort_by_key(|a| std::cmp::Reverse(a.score));
     results
+}
+
+fn sanitize_report_text(s: &str, max_chars: usize) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect()
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {

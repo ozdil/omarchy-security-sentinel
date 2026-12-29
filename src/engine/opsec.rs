@@ -151,11 +151,15 @@ pub(crate) fn clean_file(path: &Path) -> Result<(), String> {
 
     drop(tmp_file);
 
-    // Re-verify target path is still regular file and not replaced with symlink prior to rename
+    // Re-verify target path is still a regular file owned by current user prior to rename
     let pre_rename_meta = fs::symlink_metadata(path)
         .map_err(|e| format!("Cannot verify target prior to rename: {}", e))?;
     if pre_rename_meta.file_type().is_symlink() {
         return Err("Target path changed to symlink during cleaning".to_string());
+    }
+    // SAFETY: getuid has no preconditions
+    if !pre_rename_meta.is_file() || pre_rename_meta.uid() != unsafe { getuid() } {
+        return Err("Target path changed to non-regular or foreign-owned file".to_string());
     }
 
     fs::rename(&tmp_path, path)
@@ -288,7 +292,9 @@ pub(crate) fn strip_png_metadata(data: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) fn scrub_downloads() -> usize {
-    let ddir = dirs_downloads();
+    let Some(ddir) = dirs_downloads() else {
+        return 0;
+    };
     let mut cleaned = 0;
     if let Ok(entries) = fs::read_dir(ddir) {
         for entry in entries.flatten() {
@@ -310,9 +316,12 @@ pub(crate) fn scrub_downloads() -> usize {
     cleaned
 }
 
-pub(crate) fn dirs_downloads() -> PathBuf {
-    let home = env::var("HOME").unwrap_or_default();
-    Path::new(&home).join("Downloads")
+pub(crate) fn dirs_downloads() -> Option<PathBuf> {
+    let home = env::var("HOME").ok()?;
+    if !home.starts_with('/') {
+        return None;
+    }
+    Some(Path::new(&home).join("Downloads"))
 }
 
 #[cfg(test)]

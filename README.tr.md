@@ -1,6 +1,5 @@
 # Security Sentinel Hub - Omarchy Linux İçin Bütünleşik Siber Savunma ve Gizlilik Merkezi
 
-[![Omarchy Verified Plugin](https://img.shields.io/badge/Omarchy-Verified_Plugin-22c55e?style=for-the-badge)](https://github.com/omacom/omarchy-plugin-marketplace/issues/9531)
 [![Version](https://img.shields.io/github/v/release/ozdil/omarchy-security-sentinel?style=for-the-badge)](https://github.com/ozdil/omarchy-security-sentinel/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/ozdil/omarchy-security-sentinel/rust.yml?branch=master&style=for-the-badge&label=CI)](https://github.com/ozdil/omarchy-security-sentinel/actions/workflows/rust.yml)
 [![Buy Me A Coffee](https://img.shields.io/badge/Buy_Me_A_Coffee-Support_Development-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/ozdil)
@@ -12,7 +11,7 @@ Omarchy Linux için hepsi bir arada yerel siber savunma, donanım bütünlüğü
 Geliştirici: Ozan Özdil (ozdil)  
 Lisans: MIT  
 Eklenti Kimliği: ozdil.security-sentinel  
-Sürüm: 1.5.0 ([değişiklik günlüğü](CHANGELOG.md))
+Sürüm: 1.6.0 ([değişiklik günlüğü](CHANGELOG.md))
 
 ---
 
@@ -23,7 +22,16 @@ HANCORE Kurumsal Askeri Güvenlik Standartları, çekirdek seviyesinde sıfır g
 
 ---
 
-## 1.5.0 ile Gelenler
+## 1.6.0 ile Gelenler
+
+Omarchy 4.6 / Qt 6.12 uyumluluğu, dikey çubuk desteği ve ek Rust güvenlik sertleştirmeleri (tam liste: [CHANGELOG.md](CHANGELOG.md)):
+
+- Tüm `Color.*` referansları `qs.Commons as Commons` ile nitelendi, Omarchy 4.6 tema belirteçleri standartlaştırıldı ve kompakt durum noktası ile `barForeground` renkli simgeye sahip dikey çubuk desteği eklendi.
+- `Theme.qml` içindeki `Qt.rgba` dize kanalı hatası `Qt.color(...)` ile düzeltildi, parlaklık tabanlı açık tema algılaması eklendi, yazı tipi ailesi `"JetBrainsMono Nerd Font"` olarak birleştirildi ve `XDG_STATE_HOME` desteklendi.
+- `sentinel-dashboard`, `env -i` üzerinden Omarchy/XDG/Wayland/yerel ayar değişkenlerini korur, önce `omarchy-shell ozdil.security-sentinel toggle` komutunu dener ve `--standalone` ile `--cli` kiplerini destekler.
+- USB hub arayüz düğümü reddi, kopuk sembolik bağ kontrolleri, özel çalışma zamanı tuzak dosyası konumu, `--` ayırıcılı mutlak araç yolları, kontrol karakteri temizleme, zaman aşımlı engellemesiz stdin yazma ve güvenli `serde_json` çıktısı eklendi.
+
+### 1.5.0
 
 İkinci kapsamlı analizden çıkan düzeltmeler (tam liste: [CHANGELOG.md](CHANGELOG.md)):
 

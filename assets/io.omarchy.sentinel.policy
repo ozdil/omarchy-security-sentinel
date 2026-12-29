@@ -34,7 +34,7 @@
        The helper refuses hubs, so this cannot cut off every keyboard at once. -->
   <action id="io.omarchy.sentinel.usb-block">
     <description>Block an untrusted USB device</description>
-    <message>Authentication is required to de-authorize a USB device.</message>
+    <message>De-authorize an untrusted USB device to block access.</message>
     <defaults>
       <allow_any>no</allow_any>
       <allow_inactive>no</allow_inactive>

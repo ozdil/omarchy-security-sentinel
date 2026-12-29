@@ -29,7 +29,10 @@ fn exit_with_toggle_result(res: Result<bool, String>) -> ! {
 /// Prints an intervention result as JSON and exits non-zero when it failed, so the
 /// panel can tell the user instead of resetting the button as if it worked.
 fn print_intervention(res: &kernel::InterventionResult) -> ! {
-    println!("{}", serde_json::to_string(res).unwrap());
+    match serde_json::to_string(res) {
+        Ok(json) => println!("{}", json),
+        Err(e) => eprintln!("{{\"success\":false,\"message\":\"{}\"}}", e),
+    }
     std::process::exit(if res.success { 0 } else { 1 });
 }
 
@@ -53,8 +56,7 @@ fn main() {
     ) {
         let op = args.get(2).map(String::as_str).unwrap_or("");
         let res = kernel::run_privileged_operation(cmd, op, args.get(3).map(String::as_str));
-        println!("{}", serde_json::to_string(&res).unwrap());
-        std::process::exit(if res.success { 0 } else { 1 });
+        print_intervention(&res);
     }
 
     if matches!(cmd, "--daemon") {
@@ -65,16 +67,19 @@ fn main() {
     if matches!(cmd, "--verify-integrity" | "verify-integrity") {
         match kernel::calculate_self_exe_sha256() {
             Ok(hash) => {
-                println!(
-                    "{{\"self_integrity\": \"SECURE\", \"sha256\": \"{}\", \"anti_tamper\": true}}",
-                    hash
-                );
+                let payload = serde_json::json!({
+                    "self_integrity": "SECURE",
+                    "sha256": hash,
+                    "anti_tamper": true,
+                });
+                println!("{}", payload);
             }
             Err(e) => {
-                eprintln!(
-                    "{{\"self_integrity\": \"COMPROMISED\", \"error\": \"{}\"}}",
-                    e
-                );
+                let payload = serde_json::json!({
+                    "self_integrity": "COMPROMISED",
+                    "error": e,
+                });
+                eprintln!("{}", payload);
                 std::process::exit(1);
             }
         }
@@ -106,7 +111,13 @@ fn main() {
     // AI audit subcommand
     if matches!(cmd, "--ai-audit" | "ai-audit") {
         let anomalies = ai::analyze_all_processes();
-        println!("{}", serde_json::to_string_pretty(&anomalies).unwrap());
+        match serde_json::to_string_pretty(&anomalies) {
+            Ok(json) => println!("{}", json),
+            Err(e) => {
+                eprintln!("Error serializing AI audit: {}", e);
+                std::process::exit(1);
+            }
+        }
         return;
     }
 
@@ -273,13 +284,25 @@ fn main() {
             },
             color: report.threat_color,
         };
-        println!("{}", serde_json::to_string(&out).unwrap());
+        match serde_json::to_string(&out) {
+            Ok(json) => println!("{}", json),
+            Err(e) => {
+                eprintln!("Error serializing bar status: {}", e);
+                std::process::exit(1);
+            }
+        }
         return;
     }
 
     if matches!(cmd, "--json") {
         write_report_cache(&report);
-        println!("{}", serde_json::to_string(&report).unwrap());
+        match serde_json::to_string(&report) {
+            Ok(json) => println!("{}", json),
+            Err(e) => {
+                eprintln!("Error serializing report: {}", e);
+                std::process::exit(1);
+            }
+        }
         return;
     }
 
@@ -554,6 +577,20 @@ mod tests {
         assert!(
             sym_write.is_err(),
             "write_secure_state_file must refuse to overwrite symlink"
+        );
+
+        // 6b. Test dangling symlink rejection on read and write
+        let dangling = temp_dir.join("dangling_state.json");
+        std::os::unix::fs::symlink(temp_dir.join("does_not_exist"), &dangling).unwrap();
+        assert!(
+            write_secure_state_file(&dangling, b"hack").is_err(),
+            "write_secure_state_file must refuse to overwrite dangling symlink"
+        );
+        assert!(
+            read_secure_state_file(&dangling, 1024)
+                .unwrap_err()
+                .contains("Symlinks"),
+            "read_secure_state_file must reject dangling symlinks explicitly"
         );
 
         // 7. Verify no temporary files remain

@@ -2,6 +2,12 @@
 
 use super::*;
 
+fn nmcli_bin() -> Option<&'static str> {
+    ["/usr/bin/nmcli", "/bin/nmcli"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+}
+
 pub(crate) fn check_ghost_mac() -> (ModuleStatus, bool) {
     let mut is_randomized = false;
     let mut current_mac = "Unknown".to_string();
@@ -9,20 +15,22 @@ pub(crate) fn check_ghost_mac() -> (ModuleStatus, bool) {
     let mut dev_name = String::new();
 
     let deadline = Instant::now() + Duration::from_millis(1500);
-    if let Some(out) = run_cmd_bounded(
-        "nmcli",
-        &[
-            "-t",
-            "-f",
-            "NAME,TYPE,DEVICE",
-            "connection",
-            "show",
-            "--active",
-        ],
-        &[],
-        deadline,
-        8192,
-    ) {
+    if let Some(out) = nmcli_bin().and_then(|bin| {
+        run_cmd_bounded(
+            bin,
+            &[
+                "-t",
+                "-f",
+                "NAME,TYPE,DEVICE",
+                "connection",
+                "show",
+                "--active",
+            ],
+            &[],
+            deadline,
+            8192,
+        )
+    }) {
         let text = String::from_utf8_lossy(&out);
         for (name, ty, dev) in text.lines().filter_map(split_nmcli_name_type_device) {
             if ty == "802-11-wireless" {
@@ -42,20 +50,23 @@ pub(crate) fn check_ghost_mac() -> (ModuleStatus, bool) {
                 }
 
                 let sub_deadline = Instant::now() + Duration::from_millis(1500);
-                if let Some(c_out) = run_cmd_bounded(
-                    "nmcli",
-                    &[
-                        "-t",
-                        "-f",
-                        "802-11-wireless.cloned-mac-address",
-                        "connection",
-                        "show",
-                        &conn_name,
-                    ],
-                    &[],
-                    sub_deadline,
-                    4096,
-                ) {
+                if let Some(c_out) = nmcli_bin().and_then(|bin| {
+                    run_cmd_bounded(
+                        bin,
+                        &[
+                            "-t",
+                            "-f",
+                            "802-11-wireless.cloned-mac-address",
+                            "connection",
+                            "show",
+                            "--",
+                            &conn_name,
+                        ],
+                        &[],
+                        sub_deadline,
+                        4096,
+                    )
+                }) {
                     let c_val = String::from_utf8_lossy(&c_out).trim().to_string();
                     is_randomized |= cloned_mac_is_randomized(&c_val);
                 }
@@ -134,10 +145,8 @@ pub(crate) fn check_ghost_mac() -> (ModuleStatus, bool) {
     (mod_status, is_randomized)
 }
 
-/// Runs a short configuration command and reports whether it exited 0
-/// Splits one `nmcli -t -f NAME,TYPE,DEVICE` line. nmcli escapes ':' (and '\\')
-/// inside fields, so an SSID such as "Cafe:Guest" must not be split at its colon.
-fn split_nmcli_name_type_device(line: &str) -> Option<(String, String, String)> {
+/// Splits a colon-separated `nmcli -t` line, properly unescaping `\\` and `\:`.
+fn split_nmcli_fields(line: &str) -> Vec<String> {
     let mut fields = Vec::new();
     let mut cur = String::new();
     let mut chars = line.chars();
@@ -149,8 +158,20 @@ fn split_nmcli_name_type_device(line: &str) -> Option<(String, String, String)> 
         }
     }
     fields.push(cur);
-    let [name, ty, dev]: [String; 3] = fields.try_into().ok()?;
+    fields
+}
+
+/// Splits one `nmcli -t -f NAME,TYPE,DEVICE` line. nmcli escapes ':' (and '\\')
+/// inside fields, so an SSID such as "Cafe:Guest" must not be split at its colon.
+fn split_nmcli_name_type_device(line: &str) -> Option<(String, String, String)> {
+    let [name, ty, dev]: [String; 3] = split_nmcli_fields(line).try_into().ok()?;
     Some((name, ty, dev))
+}
+
+/// Splits one `nmcli -t -f NAME,TYPE` line with proper backslash unescaping.
+fn split_nmcli_name_type(line: &str) -> Option<(String, String)> {
+    let [name, ty]: [String; 2] = split_nmcli_fields(line).try_into().ok()?;
+    Some((name, ty))
 }
 
 /// `random`, `stable` (a per-network random address) and `stable-ssid` all keep the
@@ -170,9 +191,10 @@ pub(crate) fn run_ok(program: &str, args: &[&str], timeout: Duration) -> bool {
 /// Toggles Wi-Fi MAC randomization on the active wireless connection.
 /// Returns the new state, or an error the UI uses to roll back its optimistic switch.
 pub(crate) fn toggle_ghost_mac() -> Result<bool, String> {
+    let bin = nmcli_bin().ok_or("nmcli is unavailable or NetworkManager is not running")?;
     let deadline = Instant::now() + Duration::from_millis(1500);
     let out = run_cmd_bounded(
-        "nmcli",
+        bin,
         &["-t", "-f", "NAME,TYPE", "connection", "show", "--active"],
         &[],
         deadline,
@@ -180,23 +202,23 @@ pub(crate) fn toggle_ghost_mac() -> Result<bool, String> {
     )
     .ok_or("nmcli is unavailable or NetworkManager is not running")?;
     let text = String::from_utf8_lossy(&out);
-    // nmcli -t escapes ':' inside names as '\:'; the type is always the last field
     let conn = text
         .lines()
         .find_map(|line| {
-            let (name, ty) = line.rsplit_once(':')?;
-            (ty == "802-11-wireless").then(|| name.replace("\\:", ":"))
+            let (name, ty) = split_nmcli_name_type(line)?;
+            (ty == "802-11-wireless").then_some(name)
         })
         .ok_or("No active Wi-Fi connection to randomize")?;
 
     let current_cloned = run_cmd_bounded(
-        "nmcli",
+        bin,
         &[
             "-t",
             "-f",
             "802-11-wireless.cloned-mac-address",
             "connection",
             "show",
+            "--",
             &conn,
         ],
         &[],
@@ -209,10 +231,11 @@ pub(crate) fn toggle_ghost_mac() -> Result<bool, String> {
     let value = if enable { "random" } else { "permanent" };
 
     if !run_ok(
-        "nmcli",
+        bin,
         &[
             "connection",
             "modify",
+            "--",
             &conn,
             "802-11-wireless.cloned-mac-address",
             value,
@@ -226,8 +249,8 @@ pub(crate) fn toggle_ghost_mac() -> Result<bool, String> {
     }
     // Reconnecting applies the new MAC; Wi-Fi association can take several seconds
     let reapplied = run_ok(
-        "nmcli",
-        &["connection", "up", &conn],
+        bin,
+        &["connection", "up", "--", &conn],
         Duration::from_secs(15),
     );
     let what = if enable {
@@ -257,6 +280,10 @@ mod tests {
                 "802-11-wireless".to_string(),
                 "wlan0".to_string()
             ))
+        );
+        assert_eq!(
+            split_nmcli_name_type("Slash\\\\:802-11-wireless"),
+            Some(("Slash\\".to_string(), "802-11-wireless".to_string()))
         );
         assert_eq!(split_nmcli_name_type_device("a:b"), None);
     }

@@ -1,6 +1,5 @@
 # Security Sentinel Hub - Unified Cyber Defense and Privacy Sentinel for Omarchy Linux
 
-[![Omarchy Verified Plugin](https://img.shields.io/badge/Omarchy-Verified_Plugin-22c55e?style=for-the-badge)](https://github.com/omacom/omarchy-plugin-marketplace/issues/9531)
 [![Version](https://img.shields.io/github/v/release/ozdil/omarchy-security-sentinel?style=for-the-badge)](https://github.com/ozdil/omarchy-security-sentinel/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/ozdil/omarchy-security-sentinel/rust.yml?branch=master&style=for-the-badge&label=CI)](https://github.com/ozdil/omarchy-security-sentinel/actions/workflows/rust.yml)
 [![Buy Me A Coffee](https://img.shields.io/badge/Buy_Me_A_Coffee-Support_Development-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/ozdil)
@@ -9,10 +8,10 @@
 
 All-in-one native cyber defense, hardware integrity, and privacy sentinel plugin for Omarchy Linux.
 
-Author: Ozan Ozdil (ozdil)  
+Author: Ozan Özdil (ozdil)  
 License: MIT  
 Plugin ID: ozdil.security-sentinel  
-Version: 1.5.0 ([changelog](CHANGELOG.md))
+Version: 1.6.0 ([changelog](CHANGELOG.md))
 
 ---
 
@@ -23,7 +22,16 @@ Fully hardened with HANCORE Military-Grade Security Standards, providing kernel-
 
 ---
 
-## What's New in 1.5.0
+## What's New in 1.6.0
+
+Omarchy 4.6 / Qt 6.12 compatibility, vertical bar polish, and additional Rust security hardening (full list in [CHANGELOG.md](CHANGELOG.md)):
+
+- Qualified all `Color.*` references via `qs.Commons as Commons`, standardized Omarchy 4.6 theme tokens, and added vertical bar support with a compact status dot and `barForeground`-tinted icon.
+- Fixed `Theme.qml` color parsing (`Qt.color(...)` before channel access), added luminance-based light-theme detection, unified the Nerd Font family, and honored `XDG_STATE_HOME`.
+- Updated `sentinel-dashboard` to preserve Omarchy/XDG/Wayland/locale variables across `env -i`, try `omarchy-shell ozdil.security-sentinel toggle` first, and support `--standalone` and `--cli`.
+- Hardened USB hub interface rejection, dangling-symlink checks, private runtime canary storage, absolute tool paths with `--` separators, control-character sanitization, non-blocking bounded stdin writes, and `serde_json` output handling.
+
+### 1.5.0
 
 Fixes from a second full-stack analysis. Highlights (full list in [CHANGELOG.md](CHANGELOG.md)):
 

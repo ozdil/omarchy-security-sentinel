@@ -278,11 +278,14 @@ pub fn run_cmd_bounded_status(
         return None;
     }
 
+    // The direct child was already reaped by try_wait(), so do not signal -pid
+    // (the PGID could theoretically have been recycled).
     guard.active = false;
-    reap_process_group(guard.child, guard.pid);
 
     Some((exit_code, buffer))
 }
+
+const POLLOUT: i16 = 0x0004;
 
 /// Safely pipes data to stdin of a process (e.g. `nft -f -`) with deadline and process group isolation
 pub fn run_cmd_write_stdin_bounded(
@@ -323,7 +326,49 @@ pub fn run_cmd_write_stdin_bounded(
     };
 
     if let Some(mut stdin) = guard.child.stdin.take() {
-        let _ = stdin.write_all(stdin_data);
+        let raw_fd = stdin.as_raw_fd();
+        // SAFETY: F_GETFL/F_SETFL are standard POSIX operations on a valid pipe fd.
+        unsafe {
+            let flags = fcntl(raw_fd, F_GETFL, 0);
+            if flags >= 0 {
+                let _ = fcntl(raw_fd, F_SETFL, flags | O_NONBLOCK);
+            }
+        }
+        let mut written = 0usize;
+        while written < stdin_data.len() {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining_ms =
+                (deadline.saturating_duration_since(now).as_millis().min(50) as i32).max(1);
+            let mut pfd = PollFd {
+                fd: raw_fd,
+                events: POLLOUT | POLLERR | POLLHUP,
+                revents: 0,
+            };
+            // SAFETY: poll() is called with a valid pointer to one PollFd.
+            let ret = unsafe { poll(&mut pfd, 1, remaining_ms) };
+            if ret < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if ret == 0 {
+                continue;
+            }
+            if pfd.revents & (POLLERR | POLLHUP) != 0 {
+                break;
+            }
+            match stdin.write(&stdin_data[written..]) {
+                Ok(0) => break,
+                Ok(n) => written += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
     }
 
     loop {
@@ -332,8 +377,8 @@ pub fn run_cmd_write_stdin_bounded(
         }
         match guard.child.try_wait() {
             Ok(Some(status)) => {
+                // Direct child already reaped; avoid signalling a potentially recycled PGID.
                 guard.active = false;
-                reap_process_group(guard.child, guard.pid);
                 return status.success();
             }
             Ok(None) => {
@@ -371,5 +416,15 @@ mod tests {
         // The success-only wrapper still rejects non-zero exits
         let deadline = Instant::now() + Duration::from_millis(2000);
         assert!(run_cmd_bounded("/bin/sh", &["-c", "exit 2"], &[], deadline, 1024).is_none());
+    }
+
+    #[test]
+    fn test_write_stdin_bounded_enforces_deadline() {
+        let payload = vec![b'x'; 256 * 1024];
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(120);
+        let ok = run_cmd_write_stdin_bounded("/bin/sleep", &["5"], &[], &payload, deadline);
+        assert!(!ok);
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }

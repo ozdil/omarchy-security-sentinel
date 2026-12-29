@@ -65,7 +65,13 @@ pub(crate) fn check_auth_watch() -> ModuleStatus {
             {
                 failed_count += 1;
                 if fail_entries.len() < 4 {
-                    fail_entries.push(line.trim().to_string());
+                    let clean: String = line
+                        .trim()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(240)
+                        .collect();
+                    fail_entries.push(clean);
                 }
             }
         }

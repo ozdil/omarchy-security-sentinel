@@ -119,7 +119,12 @@ pub(crate) fn advisory_item(a: &Advisory) -> String {
 
 pub(crate) fn check_cve() -> ModuleStatus {
     let pkg_count = fs::read_dir("/var/lib/pacman/local")
-        .map(|entries| entries.flatten().filter(|e| e.path().is_dir()).count())
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .count()
+        })
         .unwrap_or(0);
 
     let cache_file = get_state_dir().join("cve_cache.json");
@@ -159,8 +164,16 @@ pub(crate) fn check_cve() -> ModuleStatus {
         match run_cmd_bounded_status("/usr/bin/checkupdates", &[], &[], deadline, 65536) {
             Some((0, stdout)) => {
                 let text = String::from_utf8_lossy(&stdout);
-                for l in text.lines().filter(|l| !l.trim().is_empty()) {
-                    pending_pkgs.push(l.trim().to_string());
+                for l in text.lines() {
+                    let clean: String = l
+                        .trim()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(128)
+                        .collect();
+                    if !clean.is_empty() {
+                        pending_pkgs.push(clean);
+                    }
                 }
             }
             Some((2, _)) => {}
