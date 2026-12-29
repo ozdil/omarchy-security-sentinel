@@ -1,9 +1,12 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
+use std::path::Path;
 
 const MAX_CMDLINE_READ_BYTES: u64 = 65536; // 64 KiB ceiling
+const MAX_ENVIRON_READ_BYTES: u64 = 65536; // 64 KiB ceiling
+const MAX_LINEAGE_HOPS: usize = 6;
 /// Command line kept in the report; the analysis itself sees up to 64 KiB
 const MAX_REPORTED_CMDLINE_CHARS: usize = 512;
 
@@ -28,6 +31,9 @@ pub struct ProcessAnomaly {
     /// report cannot hit a different process that reused the PID
     #[serde(default)]
     pub start_time: u64,
+    /// Parent chain walked from `/proc/<pid>/stat` (up to 6 hops, cycle-guarded)
+    #[serde(default)]
+    pub lineage: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +47,40 @@ pub struct SocketAnomaly {
     pub severity: AnomalySeverity,
     pub reasons: Vec<String>,
 }
+
+const DEV_BUILD_TOOLS: &[&str] = &[
+    "cargo", "rustc", "gcc", "g++", "cc", "cc1", "cc1plus", "clang", "clang++", "ld", "lld",
+    "mold", "make", "cmake", "ninja", "meson", "gdb", "lldb", "valgrind", "strace", "fakeroot",
+    "makepkg", "pytest", "npm", "node", "go",
+];
+
+const SUSPICIOUS_SPAWN_PARENTS: &[&str] = &[
+    "chromium",
+    "chromium-browser",
+    "google-chrome",
+    "chrome",
+    "firefox",
+    "firefox-bin",
+    "zen",
+    "zen-bin",
+    "brave",
+    "vivaldi",
+    "librewolf",
+    "thunderbird",
+    "zathura",
+    "evince",
+    "okular",
+    "libreoffice",
+    "soffice.bin",
+];
+
+const DOC_VIEWER_PARENTS: &[&str] = &["zathura", "evince", "okular", "libreoffice", "soffice.bin"];
+
+const RAW_SOCKET_TOOLS: &[&str] = &["nc", "netcat", "ncat", "socat"];
+
+const SHELL_OR_SCRIPT_CHILDREN: &[&str] = &[
+    "sh", "bash", "zsh", "dash", "ash", "ksh", "python", "python3", "perl", "ruby",
+];
 
 pub struct BehaviorAnalyzer;
 
@@ -72,18 +112,38 @@ impl BehaviorAnalyzer {
         entropy
     }
 
-    /// Evaluates a process commandline and environment to calculate threat score
+    /// Evaluates a process commandline and executable path to calculate threat score.
     pub fn evaluate_process(
         pid: i32,
         name: &str,
         exe_path: Option<&str>,
         cmdline: &str,
     ) -> Option<ProcessAnomaly> {
+        Self::evaluate_process_extended(pid, name, exe_path, cmdline, None, false)
+    }
+
+    /// Extended evaluation adding parent lineage checks and redacted `LD_PRELOAD` detection.
+    pub fn evaluate_process_extended(
+        pid: i32,
+        name: &str,
+        exe_path: Option<&str>,
+        cmdline: &str,
+        parent_name: Option<&str>,
+        ld_preload_detected: bool,
+    ) -> Option<ProcessAnomaly> {
         let mut score = 0u32;
         let mut reasons = Vec::new();
 
+        let lower_name = name.trim().to_lowercase();
         let lower_cmd = cmdline.to_lowercase();
         let lower_exe = exe_path.map(|s| s.to_lowercase()).unwrap_or_default();
+        let exe_base = lower_exe.rsplit('/').next().unwrap_or(lower_name.as_str());
+
+        // 0. Fileless /memfd: execution
+        if lower_exe.starts_with("/memfd:") {
+            score += 70;
+            reasons.push("Critical: Fileless in-memory execution via /memfd: detected".to_string());
+        }
 
         // 1. Check if executing from volatile / memory-only / suspicious directories
         let is_suspicious_location = lower_exe.starts_with("/tmp/")
@@ -119,6 +179,44 @@ impl BehaviorAnalyzer {
             } else {
                 score += 55;
                 reasons.push("Severe: Non-system running executable unlinked from disk (stealth process ghosting)".to_string());
+            }
+        }
+
+        // 2b. Redacted LD_PRELOAD detection outside dev build tools
+        if ld_preload_detected
+            && !DEV_BUILD_TOOLS.contains(&lower_name.as_str())
+            && !DEV_BUILD_TOOLS.contains(&exe_base)
+        {
+            score += 35;
+            reasons.push(
+                "Unexpected LD_PRELOAD environment override detected (value redacted)".to_string(),
+            );
+        }
+
+        // 2c. Suspicious parent -> child process spawn
+        if let Some(parent_raw) = parent_name {
+            let parent = parent_raw.trim().to_lowercase();
+            let child_is_raw = RAW_SOCKET_TOOLS.contains(&lower_name.as_str())
+                || RAW_SOCKET_TOOLS.contains(&exe_base);
+            let child_is_shell_or_script = SHELL_OR_SCRIPT_CHILDREN.contains(&lower_name.as_str())
+                || SHELL_OR_SCRIPT_CHILDREN.contains(&exe_base);
+            let interactive_or_inline = lower_cmd.contains(" -i")
+                || lower_cmd.contains(" -c ")
+                || lower_cmd.contains("/dev/tcp/")
+                || lower_cmd.contains("socket")
+                || lower_cmd.trim() == lower_name
+                || lower_cmd.trim() == lower_exe;
+            if SUSPICIOUS_SPAWN_PARENTS.contains(&parent.as_str())
+                && (child_is_raw
+                    || (DOC_VIEWER_PARENTS.contains(&parent.as_str()) && child_is_shell_or_script)
+                    || (child_is_shell_or_script && interactive_or_inline))
+            {
+                score += 55;
+                reasons.push(format!(
+                    "Suspicious process lineage: '{}' spawned '{}'",
+                    sanitize_report_text(&parent, 32),
+                    sanitize_report_text(&lower_name, 32)
+                ));
             }
         }
 
@@ -232,6 +330,7 @@ impl BehaviorAnalyzer {
             reasons,
             recommended_action,
             start_time: 0,
+            lineage: Vec::new(),
         })
     }
 
@@ -319,11 +418,81 @@ impl BehaviorAnalyzer {
     }
 }
 
+/// Extracts parent PID (field 4) from a `/proc/<pid>/stat` line.
+/// Uses `rfind(')')` because `comm` (field 2) may contain spaces or parentheses.
+pub fn parse_stat_ppid(stat: &str) -> Option<i32> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    // After ')': field 3 = state (nth 0), field 4 = ppid (nth 1).
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+fn read_proc_comm_at(proc_root: &Path, pid: i32) -> Option<String> {
+    let mut f = File::open(proc_root.join(pid.to_string()).join("comm")).ok()?;
+    let mut buf = String::new();
+    f.by_ref().take(256).read_to_string(&mut buf).ok()?;
+    let clean = sanitize_report_text(buf.trim(), 32);
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn read_proc_ppid_at(proc_root: &Path, pid: i32) -> Option<i32> {
+    let mut f = File::open(proc_root.join(pid.to_string()).join("stat")).ok()?;
+    let mut buf = String::new();
+    f.by_ref().take(4096).read_to_string(&mut buf).ok()?;
+    parse_stat_ppid(&buf)
+}
+
+/// Walks parent PIDs from `/proc/<pid>/stat` up to 6 hops with cycle detection.
+/// Returns `(lineage_entries, immediate_parent_comm)`.
+pub fn read_process_lineage_in(proc_root: &Path, pid: i32) -> (Vec<String>, Option<String>) {
+    let mut lineage = Vec::new();
+    let mut seen = HashSet::new();
+    seen.insert(pid);
+    let mut immediate_parent = None;
+    let mut current = pid;
+    for hop in 0..MAX_LINEAGE_HOPS {
+        let Some(ppid) = read_proc_ppid_at(proc_root, current) else {
+            break;
+        };
+        if ppid <= 0 || !seen.insert(ppid) {
+            break;
+        }
+        let comm = read_proc_comm_at(proc_root, ppid).unwrap_or_else(|| "unknown".to_string());
+        if hop == 0 {
+            immediate_parent = Some(comm.clone());
+        }
+        lineage.push(format!("{}:{}", ppid, comm));
+        if ppid == 1 {
+            break;
+        }
+        current = ppid;
+    }
+    (lineage, immediate_parent)
+}
+
+/// Returns true if `/proc/<pid>/environ` defines a non-empty `LD_PRELOAD=` variable.
+/// The value itself is discarded immediately so zero secrets can ever leak into reports.
+pub fn has_nonempty_ld_preload(environ_path: &Path) -> bool {
+    let Ok(mut f) = File::open(environ_path) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    if f.by_ref()
+        .take(MAX_ENVIRON_READ_BYTES)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return false;
+    }
+    buf.split(|&b| b == 0)
+        .any(|entry| entry.starts_with(b"LD_PRELOAD=") && entry.len() > b"LD_PRELOAD=".len())
+}
+
 /// Scans all processes under /proc adhering strictly to bounded reading
 pub fn analyze_all_processes() -> Vec<ProcessAnomaly> {
     let mut anomalies = Vec::new();
+    let proc_root = Path::new("/proc");
 
-    let proc_dir = match fs::read_dir("/proc") {
+    let proc_dir = match fs::read_dir(proc_root) {
         Ok(dir) => dir,
         Err(_) => return anomalies,
     };
@@ -352,15 +521,12 @@ pub fn analyze_all_processes() -> Vec<ProcessAnomaly> {
                 // first 64 KiB and score the oversize itself
                 oversized = buf.len() > MAX_CMDLINE_READ_BYTES as usize;
                 buf.truncate(MAX_CMDLINE_READ_BYTES as usize);
-                {
-                    // Split null bytes into spaces
-                    cmdline = buf
-                        .split(|&b| b == 0)
-                        .filter(|part| !part.is_empty())
-                        .map(|part| String::from_utf8_lossy(part).to_string())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                }
+                cmdline = buf
+                    .split(|&b| b == 0)
+                    .filter(|part| !part.is_empty())
+                    .map(|part| String::from_utf8_lossy(part).to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ");
             }
 
             // Read process comm / name
@@ -376,7 +542,18 @@ pub fn analyze_all_processes() -> Vec<ProcessAnomaly> {
             let exe_path_buf = fs::read_link(pid_path.join("exe")).ok();
             let exe_str = exe_path_buf.as_ref().and_then(|p| p.to_str());
 
-            let mut found = BehaviorAnalyzer::evaluate_process(pid, &proc_name, exe_str, &cmdline);
+            let parent_comm = read_proc_ppid_at(proc_root, pid)
+                .and_then(|ppid| read_proc_comm_at(proc_root, ppid));
+            let ld_preload = has_nonempty_ld_preload(&pid_path.join("environ"));
+
+            let mut found = BehaviorAnalyzer::evaluate_process_extended(
+                pid,
+                &proc_name,
+                exe_str,
+                &cmdline,
+                parent_comm.as_deref(),
+                ld_preload,
+            );
             if oversized {
                 let a = found.get_or_insert_with(|| ProcessAnomaly {
                     pid,
@@ -390,6 +567,7 @@ pub fn analyze_all_processes() -> Vec<ProcessAnomaly> {
                     reasons: Vec::new(),
                     recommended_action: "AUDIT PROCESS TREE & NETWORK MONITORING".to_string(),
                     start_time: 0,
+                    lineage: Vec::new(),
                 });
                 a.score = (a.score + 40).min(100);
                 a.severity = a.severity.max(AnomalySeverity::Medium);
@@ -399,6 +577,8 @@ pub fn analyze_all_processes() -> Vec<ProcessAnomaly> {
                 );
             }
             if let Some(mut anomaly) = found {
+                let (lineage, _) = read_process_lineage_in(proc_root, pid);
+                anomaly.lineage = lineage;
                 anomaly.start_time = crate::kernel::process_start_time(pid).unwrap_or(0);
                 anomalies.push(anomaly);
             }

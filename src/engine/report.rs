@@ -14,8 +14,12 @@ pub(crate) fn assemble_report(
     badusb_mod: ModuleStatus,
     self_integrity_hash: String,
 ) -> SentinelReport {
+    let posture = read_omablock_posture();
     let (ai_mod, ai_threat_score, ai_anomalies) = check_ai_behavior();
-    let (dns_mod, dns_dot_enabled) = check_dns_leak();
+    let (auth_mod, quarantinable_ips) = check_auth_watch();
+    let persistence_mod = check_persistence();
+    let (hardening_mod, hardening_score, hardening_checks) = evaluate_hardening();
+    let (dns_mod, dns_dot_enabled) = check_dns_leak_with_posture(posture.as_ref());
     let (ghost_mac_mod, ghost_mac_enabled) = check_ghost_mac();
 
     let modules = vec![
@@ -23,8 +27,10 @@ pub(crate) fn assemble_report(
         check_network_sockets(),
         badusb_mod,
         check_cve(),
-        check_auth_watch(),
+        auth_mod,
         check_tripwire(),
+        persistence_mod,
+        hardening_mod,
         dns_mod,
         ghost_mac_mod,
         check_opsec_cleaner(),
@@ -36,6 +42,21 @@ pub(crate) fn assemble_report(
     let blackout = kernel::kernel_network_blackout_state();
 
     let kernel_capabilities = probe_kernel_capabilities();
+
+    let (omablock_bridge_active, omablock_live_dns, omablock_blocking_level, omablock_active_rules) =
+        match posture {
+            Some(p) => (
+                p.enabled,
+                p.enabled && p.live_dns_active,
+                p.blocking_level
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(32)
+                    .collect(),
+                p.active_rules,
+            ),
+            None => (false, false, String::new(), 0),
+        };
 
     let now = unix_now();
     SentinelReport {
@@ -55,6 +76,13 @@ pub(crate) fn assemble_report(
         modules,
         timestamp: utc_timestamp(now),
         generated_at: now,
+        hardening_score,
+        hardening_checks,
+        quarantinable_ips,
+        omablock_bridge_active,
+        omablock_live_dns,
+        omablock_blocking_level,
+        omablock_active_rules,
     }
 }
 
@@ -86,7 +114,7 @@ fn probe_kernel_capabilities() -> Vec<String> {
 }
 
 /// RFC 3339 UTC time for a Unix timestamp (civil-from-days, no time zone database)
-fn utc_timestamp(secs: u64) -> String {
+pub(crate) fn utc_timestamp(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     let z = days + 719_468;

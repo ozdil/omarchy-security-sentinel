@@ -1319,6 +1319,535 @@ fn blackout_marker_matches_boot() -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Kernel sysctl hardening (apply / rollback)
+// ---------------------------------------------------------------------------
+
+pub const SYSCTL_HARDENING_CONF: &str = "/etc/sysctl.d/90-omarchy-sentinel-hardening.conf";
+pub const SYSCTL_ROLLBACK_DIR: &str = "/var/lib/omarchy-sentinel";
+pub const SYSCTL_ROLLBACK_PATH: &str = "/var/lib/omarchy-sentinel/sysctl.rollback.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SysctlCmp {
+    Min,
+    Exact,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SysctlControl {
+    pub key: &'static str,
+    pub proc_rel: &'static str,
+    pub target: &'static str,
+    pub target_num: i64,
+    pub cmp: SysctlCmp,
+    pub label: &'static str,
+}
+
+impl SysctlControl {
+    pub fn matches(&self, val: i64) -> bool {
+        match self.cmp {
+            SysctlCmp::Min => val >= self.target_num,
+            SysctlCmp::Exact => val == self.target_num,
+        }
+    }
+}
+
+/// 12 desktop-safe kernel/network sysctl hardening controls shared by both
+/// the unprivileged scorer and the root-side privileged helper.
+pub const SYSCTL_HARDENING_CONTROLS: &[SysctlControl] = &[
+    SysctlControl {
+        key: "kernel.kptr_restrict",
+        proc_rel: "kernel/kptr_restrict",
+        target: "2",
+        target_num: 1,
+        cmp: SysctlCmp::Min,
+        label: "Restrict kernel pointer exposure",
+    },
+    SysctlControl {
+        key: "kernel.dmesg_restrict",
+        proc_rel: "kernel/dmesg_restrict",
+        target: "1",
+        target_num: 1,
+        cmp: SysctlCmp::Exact,
+        label: "Restrict dmesg ring buffer",
+    },
+    SysctlControl {
+        key: "kernel.yama.ptrace_scope",
+        proc_rel: "kernel/yama/ptrace_scope",
+        target: "1",
+        target_num: 1,
+        cmp: SysctlCmp::Min,
+        label: "Restrict ptrace via Yama LSM",
+    },
+    SysctlControl {
+        key: "kernel.unprivileged_bpf_disabled",
+        proc_rel: "kernel/unprivileged_bpf_disabled",
+        target: "1",
+        target_num: 1,
+        cmp: SysctlCmp::Min,
+        label: "Disable unprivileged eBPF",
+    },
+    SysctlControl {
+        key: "kernel.perf_event_paranoid",
+        proc_rel: "kernel/perf_event_paranoid",
+        target: "2",
+        target_num: 2,
+        cmp: SysctlCmp::Min,
+        label: "Restrict perf_event access",
+    },
+    SysctlControl {
+        key: "fs.protected_symlinks",
+        proc_rel: "fs/protected_symlinks",
+        target: "1",
+        target_num: 1,
+        cmp: SysctlCmp::Exact,
+        label: "Protect sticky-dir symlinks",
+    },
+    SysctlControl {
+        key: "fs.protected_hardlinks",
+        proc_rel: "fs/protected_hardlinks",
+        target: "1",
+        target_num: 1,
+        cmp: SysctlCmp::Exact,
+        label: "Protect hardlink creation",
+    },
+    SysctlControl {
+        key: "fs.protected_fifos",
+        proc_rel: "fs/protected_fifos",
+        target: "2",
+        target_num: 1,
+        cmp: SysctlCmp::Min,
+        label: "Protect world-writable FIFOs",
+    },
+    SysctlControl {
+        key: "fs.protected_regular",
+        proc_rel: "fs/protected_regular",
+        target: "2",
+        target_num: 1,
+        cmp: SysctlCmp::Min,
+        label: "Protect world-writable regular files",
+    },
+    SysctlControl {
+        key: "net.ipv4.conf.all.rp_filter",
+        proc_rel: "net/ipv4/conf/all/rp_filter",
+        target: "1",
+        target_num: 1,
+        cmp: SysctlCmp::Min,
+        label: "Enable reverse-path filtering",
+    },
+    SysctlControl {
+        key: "net.ipv4.tcp_syncookies",
+        proc_rel: "net/ipv4/tcp_syncookies",
+        target: "1",
+        target_num: 1,
+        cmp: SysctlCmp::Exact,
+        label: "Enable TCP SYN cookies",
+    },
+    SysctlControl {
+        key: "net.ipv4.conf.all.accept_redirects",
+        proc_rel: "net/ipv4/conf/all/accept_redirects",
+        target: "0",
+        target_num: 0,
+        cmp: SysctlCmp::Exact,
+        label: "Reject ICMP redirects",
+    },
+];
+
+fn write_file_atomic_nofollow(
+    path: &Path,
+    content: &[u8],
+    mode: u32,
+    expected_uid: u32,
+) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("Invalid parent directory for {}", path.display()))?;
+    match std::fs::symlink_metadata(parent) {
+        Ok(m) => {
+            if m.file_type().is_symlink() || !m.file_type().is_dir() || m.uid() != expected_uid {
+                return Err(format!(
+                    "Parent directory {} is unsafe or has unexpected owner",
+                    parent.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("Failed to create {}: {}", parent.display(), err))?;
+            let dir_mode = if mode == 0o600 { 0o700 } else { 0o755 };
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(dir_mode));
+        }
+        Err(e) => return Err(format!("Cannot inspect {}: {}", parent.display(), e)),
+    }
+
+    match std::fs::symlink_metadata(path) {
+        Ok(dest) => {
+            if dest.file_type().is_symlink() || !dest.is_file() || dest.uid() != expected_uid {
+                return Err(format!(
+                    "Refusing to overwrite unsafe or foreign file {}",
+                    path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Cannot inspect {}: {}", path.display(), e)),
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp_path = parent.join(format!(".tmp_sysctl_{}_{}", std::process::id(), nanos));
+
+    struct Cleanup<'a>(&'a Path, bool);
+    impl<'a> Drop for Cleanup<'a> {
+        fn drop(&mut self) {
+            if self.1 {
+                let _ = std::fs::remove_file(self.0);
+            }
+        }
+    }
+    let mut guard = Cleanup(&tmp_path, true);
+
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .custom_flags(O_NOFOLLOW)
+        .open(&tmp_path)
+        .map_err(|e| format!("Failed to create temp file {}: {}", tmp_path.display(), e))?;
+    let _ = f.set_permissions(std::fs::Permissions::from_mode(mode));
+    f.write_all(content)
+        .map_err(|e| format!("Failed to write {}: {}", tmp_path.display(), e))?;
+    f.sync_all()
+        .map_err(|e| format!("Failed to sync {}: {}", tmp_path.display(), e))?;
+    drop(f);
+
+    std::fs::rename(&tmp_path, path)
+        .map_err(|e| format!("Failed to rename into {}: {}", path.display(), e))?;
+    guard.1 = false;
+    Ok(())
+}
+
+fn write_sysctl_value(proc_sys_root: &Path, proc_rel: &str, value: i64) -> Result<(), String> {
+    let target = proc_sys_root.join(proc_rel);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(&target)
+        .map_err(|e| format!("Cannot open {}: {}", target.display(), e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Cannot stat {}: {}", target.display(), e))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", target.display()));
+    }
+    let payload = format!("{}\n", value);
+    file.write_all(payload.as_bytes())
+        .map_err(|e| format!("Failed to write {}: {}", target.display(), e))
+}
+
+fn read_sysctl_int(proc_sys_root: &Path, proc_rel: &str) -> Option<i64> {
+    let path = proc_sys_root.join(proc_rel);
+    let raw = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let mut buf = Vec::new();
+    raw.take(64).read_to_end(&mut buf).ok()?;
+    String::from_utf8_lossy(&buf).trim().parse::<i64>().ok()
+}
+
+/// Applies the 12 validated sysctl hardening controls, snapshotting prior values first.
+pub fn apply_sysctl_hardening_in(
+    proc_sys_root: &Path,
+    conf_path: &Path,
+    rollback_path: &Path,
+    expected_uid: u32,
+) -> InterventionResult {
+    const ACTION: &str = "apply_sysctl_hardening";
+    let target = conf_path.to_string_lossy().into_owned();
+
+    // Preserve the original pre-hardening snapshot if one already exists and is valid.
+    let has_rollback = match std::fs::symlink_metadata(rollback_path) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() || m.uid() != expected_uid => {
+            return InterventionResult::err(
+                ACTION,
+                &target,
+                "Existing rollback snapshot is unsafe or not owned by expected user",
+            );
+        }
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return InterventionResult::err(
+                ACTION,
+                &target,
+                &format!("Cannot inspect rollback snapshot: {}", e),
+            );
+        }
+    };
+
+    if !has_rollback {
+        let mut snapshot = std::collections::BTreeMap::new();
+        for ctrl in SYSCTL_HARDENING_CONTROLS {
+            if let Some(val) = read_sysctl_int(proc_sys_root, ctrl.proc_rel) {
+                snapshot.insert(ctrl.key.to_string(), val);
+            }
+        }
+        let json = match serde_json::to_vec_pretty(&snapshot) {
+            Ok(j) => j,
+            Err(e) => {
+                return InterventionResult::err(
+                    ACTION,
+                    &target,
+                    &format!("Failed to serialize rollback snapshot: {}", e),
+                );
+            }
+        };
+        if let Err(e) = write_file_atomic_nofollow(rollback_path, &json, 0o600, expected_uid) {
+            return InterventionResult::err(ACTION, &target, &e);
+        }
+    }
+
+    let mut conf = String::from("# Managed by Omarchy Security Sentinel v2.0\n");
+    for ctrl in SYSCTL_HARDENING_CONTROLS {
+        conf.push_str(&format!("{} = {}\n", ctrl.key, ctrl.target));
+    }
+    if let Err(e) = write_file_atomic_nofollow(conf_path, conf.as_bytes(), 0o644, expected_uid) {
+        return InterventionResult::err(ACTION, &target, &e);
+    }
+
+    let mut applied = 0usize;
+    let mut skipped = 0usize;
+    let mut errors = Vec::new();
+    for ctrl in SYSCTL_HARDENING_CONTROLS {
+        let val: i64 = match ctrl.target.parse() {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if !proc_sys_root.join(ctrl.proc_rel).exists() {
+            skipped += 1;
+            continue;
+        }
+        match write_sysctl_value(proc_sys_root, ctrl.proc_rel, val) {
+            Ok(()) => applied += 1,
+            Err(e) => errors.push(format!("{}: {}", ctrl.key, e)),
+        }
+    }
+
+    if !errors.is_empty() && applied == 0 {
+        return InterventionResult::err(
+            ACTION,
+            &target,
+            &format!(
+                "Failed to apply live sysctl controls: {}",
+                errors.join("; ")
+            ),
+        );
+    }
+
+    let msg = if errors.is_empty() {
+        format!(
+            "Applied {} sysctl hardening controls ({} unavailable on this kernel); rollback saved",
+            applied, skipped
+        )
+    } else {
+        format!(
+            "Applied {} sysctl hardening controls ({} failed, {} unavailable)",
+            applied,
+            errors.len(),
+            skipped
+        )
+    };
+    InterventionResult::ok(ACTION, &target, &msg)
+}
+
+/// Restores the snapshotted sysctl values and removes the Sentinel hardening drop-in.
+pub fn rollback_sysctl_hardening_in(
+    proc_sys_root: &Path,
+    conf_path: &Path,
+    rollback_path: &Path,
+    expected_uid: u32,
+) -> InterventionResult {
+    const ACTION: &str = "rollback_sysctl_hardening";
+    let target = conf_path.to_string_lossy().into_owned();
+
+    let raw = match OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(rollback_path)
+    {
+        Ok(mut f) => {
+            let meta = match f.metadata() {
+                Ok(m) => m,
+                Err(e) => {
+                    return InterventionResult::err(
+                        ACTION,
+                        &target,
+                        &format!("Cannot stat rollback snapshot: {}", e),
+                    );
+                }
+            };
+            if !meta.is_file() || meta.uid() != expected_uid {
+                return InterventionResult::err(
+                    ACTION,
+                    &target,
+                    "Rollback snapshot is not a safely owned regular file",
+                );
+            }
+            let mut buf = Vec::new();
+            if let Err(e) = (&mut f).take(16 * 1024 + 1).read_to_end(&mut buf) {
+                return InterventionResult::err(
+                    ACTION,
+                    &target,
+                    &format!("Cannot read rollback snapshot: {}", e),
+                );
+            }
+            if buf.len() > 16 * 1024 {
+                return InterventionResult::err(
+                    ACTION,
+                    &target,
+                    "Rollback snapshot exceeds maximum size (16 KiB)",
+                );
+            }
+            buf
+        }
+        Err(e) => {
+            return InterventionResult::err(
+                ACTION,
+                &target,
+                &format!("No sysctl rollback snapshot found: {}", e),
+            );
+        }
+    };
+
+    let snapshot: std::collections::BTreeMap<String, i64> = match serde_json::from_slice(&raw) {
+        Ok(s) => s,
+        Err(e) => {
+            return InterventionResult::err(
+                ACTION,
+                &target,
+                &format!("Invalid rollback snapshot JSON: {}", e),
+            );
+        }
+    };
+
+    // Refuse symlinked drop-in before removing.
+    match std::fs::symlink_metadata(conf_path) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() || m.uid() != expected_uid => {
+            return InterventionResult::err(
+                ACTION,
+                &target,
+                "Hardening drop-in path is unsafe; refusing to remove",
+            );
+        }
+        Ok(_) => {
+            if let Err(e) = std::fs::remove_file(conf_path) {
+                return InterventionResult::err(
+                    ACTION,
+                    &target,
+                    &format!("Failed to remove hardening drop-in: {}", e),
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return InterventionResult::err(
+                ACTION,
+                &target,
+                &format!("Cannot inspect hardening drop-in: {}", e),
+            );
+        }
+    }
+
+    let mut restored = 0usize;
+    let mut errors = Vec::new();
+    for (key, value) in &snapshot {
+        let Some(ctrl) = SYSCTL_HARDENING_CONTROLS.iter().find(|c| c.key == key) else {
+            errors.push(format!("Rejected unknown key '{}'", key));
+            continue;
+        };
+        if !proc_sys_root.join(ctrl.proc_rel).exists() {
+            continue;
+        }
+        match write_sysctl_value(proc_sys_root, ctrl.proc_rel, *value) {
+            Ok(()) => restored += 1,
+            Err(e) => errors.push(format!("{}: {}", key, e)),
+        }
+    }
+
+    if errors.is_empty() {
+        let _ = std::fs::remove_file(rollback_path);
+        InterventionResult::ok(
+            ACTION,
+            &target,
+            &format!(
+                "Rolled back {} sysctl controls and removed {}",
+                restored,
+                conf_path.display()
+            ),
+        )
+    } else {
+        InterventionResult::err(
+            ACTION,
+            &target,
+            &format!(
+                "Restored {} control(s) with errors: {}",
+                restored,
+                errors.join("; ")
+            ),
+        )
+    }
+}
+
+/// Applies the 12 validated sysctl hardening controls via root-side polkit helper.
+pub fn kernel_apply_sysctl_hardening() -> InterventionResult {
+    // SAFETY: getuid has no preconditions.
+    if unsafe { getuid() } == 0 {
+        return apply_sysctl_hardening_in(
+            Path::new("/proc/sys"),
+            Path::new(SYSCTL_HARDENING_CONF),
+            Path::new(SYSCTL_ROLLBACK_PATH),
+            0,
+        );
+    }
+    if let Some(res) =
+        escalate_via_helper(PRIVILEGED_INTERVENTION_FLAG, &["apply-sysctl-hardening"])
+    {
+        return res;
+    }
+    InterventionResult::err(
+        "apply_sysctl_hardening",
+        SYSCTL_HARDENING_CONF,
+        "Applying sysctl hardening requires the root-owned /usr/bin/sentinel-engine and polkit policy",
+    )
+}
+
+/// Rolls back the Sentinel sysctl hardening drop-in and restores prior kernel values.
+pub fn kernel_rollback_sysctl_hardening() -> InterventionResult {
+    // SAFETY: getuid has no preconditions.
+    if unsafe { getuid() } == 0 {
+        return rollback_sysctl_hardening_in(
+            Path::new("/proc/sys"),
+            Path::new(SYSCTL_HARDENING_CONF),
+            Path::new(SYSCTL_ROLLBACK_PATH),
+            0,
+        );
+    }
+    if let Some(res) =
+        escalate_via_helper(PRIVILEGED_INTERVENTION_FLAG, &["rollback-sysctl-hardening"])
+    {
+        return res;
+    }
+    InterventionResult::err(
+        "rollback_sysctl_hardening",
+        SYSCTL_HARDENING_CONF,
+        "Rolling back sysctl hardening requires the root-owned /usr/bin/sentinel-engine and polkit policy",
+    )
+}
+
+// ---------------------------------------------------------------------------
 // Root-side helper entry point
 // ---------------------------------------------------------------------------
 
@@ -1357,6 +1886,10 @@ pub fn run_privileged_operation(flag: &str, op: &str, arg: Option<&str>) -> Inte
         (PRIVILEGED_USB_BLOCK_FLAG, "deauth-usb") => kernel_deauth_usb(arg.unwrap_or("")),
         (PRIVILEGED_USB_TRUST_FLAG, "reauth-usb") => kernel_reauth_usb(arg.unwrap_or("")),
         (PRIVILEGED_INTERVENTION_FLAG, "sever-socket") => kernel_sever_socket(arg.unwrap_or("")),
+        (PRIVILEGED_INTERVENTION_FLAG, "apply-sysctl-hardening") => kernel_apply_sysctl_hardening(),
+        (PRIVILEGED_INTERVENTION_FLAG, "rollback-sysctl-hardening") => {
+            kernel_rollback_sysctl_hardening()
+        }
         (PRIVILEGED_NETWORK_FLAG, "quarantine") => kernel_quarantine_ip(arg.unwrap_or("")),
         (PRIVILEGED_NETWORK_FLAG, "blackout-apply") => kernel_apply_network_blackout(),
         (PRIVILEGED_NETWORK_FLAG, "blackout-clear") => kernel_clear_network_blackout(),

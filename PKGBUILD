@@ -1,6 +1,6 @@
 # Maintainer: Ozan Özdil
 pkgname=omarchy-security-sentinel
-pkgver=1.6.0
+pkgver=2.0.0
 pkgrel=1
 pkgdesc="Unified Cyber Security & Privacy Sentinel Hub for Omarchy Linux"
 arch=('x86_64')
@@ -9,7 +9,8 @@ license=('MIT')
 depends=('bash' 'quickshell' 'polkit' 'networkmanager' 'libnotify' 'systemd' 'nftables' 'iproute2')
 optdepends=('arch-audit: CVE data from the Arch Security Tracker'
             'pacman-contrib: pending update check (checkupdates)'
-            'zenity: file picker for the OpSec metadata scrubber')
+            'zenity: file picker for the OpSec metadata scrubber'
+            'wl-clipboard: clipboard image metadata scrubbing')
 makedepends=('cargo' 'git')
 install=omarchy-security-sentinel.install
 # A git tag source has no tarball to checksum

@@ -378,3 +378,114 @@ fn test_process_anomaly_sanitizes_control_chars() {
     assert!(!res.cmdline.contains('\r'));
     assert!(!res.cmdline.contains('\n'));
 }
+
+#[test]
+fn test_evaluate_process_memfd_and_ld_preload_redaction() {
+    let memfd = BehaviorAnalyzer::evaluate_process_extended(
+        7001,
+        "dropper",
+        Some("/memfd:stage1 (deleted)"),
+        "./dropper",
+        None,
+        false,
+    )
+    .expect("/memfd: execution must be flagged");
+    assert!(memfd.score >= 70);
+    assert!(memfd.reasons.iter().any(|r| r.contains("/memfd:")));
+
+    // LD_PRELOAD outside dev tools raises warning without leaking value
+    let dir = std::env::temp_dir().join(format!("sentinel_env_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let env_file = dir.join("environ");
+    std::fs::write(
+        &env_file,
+        b"HOME=/home/u\0LD_PRELOAD=/tmp/SUPER_SECRET_HOOK.so\0",
+    )
+    .unwrap();
+    assert!(sentinel_engine::ai::has_nonempty_ld_preload(&env_file));
+    let preloaded = BehaviorAnalyzer::evaluate_process_extended(
+        7002,
+        "curl",
+        Some("/usr/bin/curl"),
+        "curl https://example.com",
+        None,
+        true,
+    )
+    .expect("LD_PRELOAD on curl must be flagged");
+    assert!(preloaded.reasons.iter().any(|r| r.contains("redacted")));
+    assert!(!preloaded
+        .reasons
+        .iter()
+        .any(|r| r.contains("SUPER_SECRET_HOOK")));
+    // Dev build tools are exempted
+    assert!(BehaviorAnalyzer::evaluate_process_extended(
+        7003,
+        "cargo",
+        Some("/usr/bin/cargo"),
+        "cargo test",
+        None,
+        true,
+    )
+    .is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_evaluate_process_suspicious_parent_lineage_and_cycle_guard() {
+    let ff = BehaviorAnalyzer::evaluate_process_extended(
+        8001,
+        "bash",
+        Some("/usr/bin/bash"),
+        "bash -i",
+        Some("firefox"),
+        false,
+    )
+    .expect("firefox spawning interactive bash must be flagged");
+    assert!(ff.score >= 55);
+    assert!(ff.reasons.iter().any(|r| r.contains("lineage")));
+
+    let doc = BehaviorAnalyzer::evaluate_process_extended(
+        8002,
+        "sh",
+        Some("/usr/bin/sh"),
+        "sh -c id",
+        Some("libreoffice"),
+        false,
+    )
+    .expect("libreoffice spawning sh must be flagged");
+    assert!(doc.score >= 55);
+
+    let raw_sock = BehaviorAnalyzer::evaluate_process_extended(
+        8003,
+        "nc",
+        Some("/usr/bin/nc"),
+        "nc 198.51.100.1 443",
+        Some("chromium"),
+        false,
+    )
+    .expect("chromium spawning nc must be flagged");
+    assert!(raw_sock.score >= 55);
+
+    // Cycle detection on synthetic /proc
+    let proc_root = std::env::temp_dir().join(format!("sentinel_lineage_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&proc_root);
+    for (pid, ppid, comm) in [(10, 20, "child (x)"), (20, 10, "parent")] {
+        let pdir = proc_root.join(pid.to_string());
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(pdir.join("comm"), format!("{}\n", comm)).unwrap();
+        std::fs::write(
+            pdir.join("stat"),
+            format!("{} ({}) S {} 1 1\n", pid, comm, ppid),
+        )
+        .unwrap();
+    }
+    let (chain, immediate) = sentinel_engine::ai::read_process_lineage_in(&proc_root, 10);
+    assert_eq!(immediate.as_deref(), Some("parent"));
+    assert_eq!(chain, vec!["20:parent".to_string()]);
+    assert_eq!(
+        sentinel_engine::ai::parse_stat_ppid("42 (weird (name)) S 17 42 42"),
+        Some(17)
+    );
+    let _ = std::fs::remove_dir_all(&proc_root);
+}

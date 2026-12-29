@@ -3,6 +3,59 @@
 All notable changes to Security Sentinel are listed here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [2.0.0] - 2026-12-29
+
+Major v2.0 release delivering real-time `inotify` FIM, Persistence & Plugin
+supply-chain integrity monitoring, the Kernel & Boot Hardening Studio with
+reversible Polkit sysctl profiles, process lineage & fileless `/memfd:`
+heuristics, outbound C2 owner correlation, auth brute-force IP quarantine,
+SHA-256 hash-chained incident timeline, read-only OmaBlock v2.0 threat bridge,
+OpSec Studio v2 (WebP/SVG/PDF & Wayland clipboard scrubbing), and a 4-tab
+Omarchy 4.6 UI.
+
+### Added
+
+- **Real-time `inotify` FIM (`src/inotify_watch.rs`)**: zero-dependency Linux
+  `inotify_init1(IN_NONBLOCK | IN_CLOEXEC)` wrapper multiplexed alongside
+  `UEventSocket` via `poll(2)` in `--daemon` for immediate response on canary
+  decoys, SSH config, shell startup scripts, user unit files, Hyprland configs,
+  autostart entries, Omarchy plugins, and the OmaBlock runtime bridge.
+- **Persistence & Plugin Supply-Chain FIM (`persistence`)**: SHA-256 baseline
+  (`persistence_baseline.json`, mode `0600`, `O_NOFOLLOW`) covering SSH
+  `authorized_keys`/`config` (`ProxyCommand`/`LocalCommand`/`PermitLocalCommand`
+  anomalies), user unit files, Hyprland configs (`exec`/`exec-once` highlights),
+  desktop autostart files, shell startup files, `/etc/ld.so.preload`, and
+  Omarchy plugin manifests/QML entry points, with `--approve-persistence`.
+- **Kernel & Boot Hardening Studio (`hardening`)**: deterministic 0–100 Host
+  Hardening Score evaluating UEFI Secure Boot, TPM 2.0, LUKS/`dm-crypt`, 12
+  desktop-safe `/proc/sys` controls, `/proc/sys/kernel/tainted` decoding, and
+  firewall vs wildcard TCP listener exposure. Adds reversible
+  `apply-sysctl-hardening` / `rollback-sysctl-hardening` under the existing
+  `--privileged-intervention` (`auth_admin`) Polkit helper, with user CLI flags
+  `--apply-hardening` and `--rollback-hardening`.
+- **Process Lineage, `/memfd:`, C2 Correlation & Brute-Force Quarantine**:
+  walks `/proc/<pid>/stat` parent lineage up to 6 hops with cycle detection,
+  flags `/memfd:` fileless execution, flags redacted `LD_PRELOAD` outside dev
+  build tools, detects suspicious browser/viewer child spawns, correlates
+  non-loopback `ESTABLISHED` sockets (any port including 443/80) with volatile
+  or shell owners, and exposes `quarantinable_ips` (`>= 5` failures from a
+  single remote IP) with `--quarantine-ip`.
+- **SHA-256 Hash-Chained Incident Timeline & OmaBlock v2.0 Threat Bridge**:
+  append-only, deduplicated, anchor-protected `incidents.jsonl` ledger with
+  `--timeline`, `--verify-timeline`, and `--export-report <path>` (`.md` or
+  `.json`). Safely consumes OmaBlock v2.0 `threat_events.jsonl` and
+  `posture.json` (`O_NOFOLLOW | O_NONBLOCK`, `st_uid == geteuid()`, bounded
+  reads) and annotates `dns` when `doh_dot_safe` is active.
+- **OpSec Studio v2**: lossless WebP (`EXIF`/`XMP ` removal + `VP8X` flag
+  clearing), SVG (blocks `<script`/`javascript:`, strips `<metadata>`, comments,
+  and `inkscape:*`/`sodipodi:*` attributes), PDF (exact byte-length `/Info` and
+  XMP scrubbing preserving `xref` offsets), `--scrub-file`, and Wayland
+  clipboard image scrubbing via `--scrub-clipboard`.
+- **4-Tab UI v2.0 (`Panel.qml`, `qml/MainWindow.qml`)**: Overview (11
+  modules), Timeline (`CHAIN VERIFIED`/`CHAIN TAMPERED` + filters + export),
+  Hardening & FIM (12 sysctl controls, Apply/Rollback, Approve Baseline,
+  Quarantine IP), and OpSec Studio (drop zone + file/Downloads/clipboard).
+
 ## [1.6.0] - Unreleased
 
 Omarchy 4.6 / Qt 6.12 compatibility, vertical bar support, standalone theme

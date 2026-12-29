@@ -11,18 +11,30 @@ Omarchy Linux için hepsi bir arada yerel siber savunma, donanım bütünlüğü
 Geliştirici: Ozan Özdil (ozdil)  
 Lisans: MIT  
 Eklenti Kimliği: ozdil.security-sentinel  
-Sürüm: 1.6.0 ([değişiklik günlüğü](CHANGELOG.md))
+Sürüm: 2.0.0 ([değişiklik günlüğü](CHANGELOG.md))
 
 ---
 
 ## Genel Bakış
 
-Security Sentinel Hub, 9 Linux savunma ve gizlilik alt sistemini tek bir yüksek başarımlı yerel Rust servisinde (`sentinel-engine`) ve temayla uyumlu Quickshell arayüzünde birleştirir.
-HANCORE Kurumsal Askeri Güvenlik Standartları, çekirdek seviyesinde sıfır güven politikaları, sınırlandırılmış IPC süreçleri ve gerçek zamanlı donanım bütünlüğü doğrulaması sunar.
+Security Sentinel Hub, 11 Linux savunma ve gizlilik alt sistemini tek bir yüksek başarımlı yerel Rust servisinde (`sentinel-engine`) ve temayla uyumlu 4 sekmeli Quickshell arayüzünde birleştirir.
+HANCORE Kurumsal Askeri Güvenlik Standartları, çekirdek seviyesinde sıfır güven politikaları, gerçek zamanlı `inotify` dosya bütünlüğü izleme, sınırlandırılmış IPC süreçleri ve donanım bütünlüğü doğrulaması sunar.
 
 ---
 
-## 1.6.0 ile Gelenler
+## 2.0.0 ile Gelenler
+
+Kapsamlı v2.0 sürümü (tam liste: [CHANGELOG.md](CHANGELOG.md)):
+
+- **Gerçek zamanlı `inotify` FIM**: USB uevent dinleyicisi ile `poll(2)` üzerinden çoklanan bağımlılıksız Linux `inotify` sarmalayıcısı.
+- **Kalıcılık ve Eklenti Tedarik Zinciri FIM**: SSH `authorized_keys`/`config`, kullanıcı birim dosyaları, Hyprland `exec`/`exec-once`, başlangıç dosyaları, `/etc/ld.so.preload` ve Omarchy eklentileri için SHA-256 taban doğrulaması (`--approve-persistence`).
+- **Çekirdek ve Önyükleme Sertleştirme Stüdyosu**: UEFI Secure Boot, TPM 2.0, LUKS/`dm-crypt`, 12 `/proc/sys` ayarı, taint analizi ve güvenlik duvarı denetimi ile 0–100 puanlama ve geri alınabilir Polkit uygulama/geri alma (`--apply-hardening`, `--rollback-hardening`).
+- **Süreç Soy Ağacı, `/memfd:`, C2 Korelasyonu ve Kaba Kuvvet Karantinası**: 6 adımlı döngü korumalı soy ağacı, dosyasız `/memfd:` tespiti, maskelenmiş `LD_PRELOAD` algılaması ve `>= 5` başarısız giriş yapan uzak IP'ler için `--quarantine-ip`.
+- **SHA-256 Zincirli Olay Zaman Çizelgesi ve OmaBlock v2.0 Köprüsü**: `incidents.jsonl` zincir doğrulaması (`--timeline`, `--verify-timeline`), Markdown/JSON dışa aktarım (`--export-report`) ve OmaBlock v2.0 salt okunur tehdit olayları köprüsü.
+- **OpSec Studio v2**: Kayıpsız WebP, aktif betik engelleyen SVG, `xref` ofsetlerini koruyan PDF ve Wayland pano temizleme (`--scrub-clipboard`).
+- **4 Sekmeli Omarchy 4.6 Arayüzü**: Genel Bakış (11 modül), Zaman Çizelgesi, Sertleştirme & FIM ve OpSec Studio.
+
+### 1.6.0
 
 Omarchy 4.6 / Qt 6.12 uyumluluğu, dikey çubuk desteği ve ek Rust güvenlik sertleştirmeleri (tam liste: [CHANGELOG.md](CHANGELOG.md)):
 
@@ -68,7 +80,9 @@ Kapsamlı bir güvenlik denetiminden çıkan sürüm. Öne çıkanlar (tam liste
 6. DNS Sızıntı Kalkanı (DoT): `omarchy-dns` ile Cloudflare DNS-over-TLS (1.1.1.1, systemd-resolved'da opportunistic kip). `omarchy dns Custom` ile ayarlanmış özel çözümleyici olduğu gibi gösterilir ve üzerine yazılmaz.
 7. Hayalet MAC (Wi-Fi Rastgeleleştirici): NetworkManager (`nmcli`) ile bağlantı başına rastgele MAC adresi.
 8. Süreç Davranış Sezgileri ("AI Behavioral Threat Shield"): Her süreç için kural tabanlı puanlama: `/tmp` gibi yazılabilir yollardan çalışma, ters kabuk ve madenci komut satırı imzaları, yüksek entropili argümanlar ve 64 KiB'yi aşan (dolgulu) komut satırları. Makine öğrenmesi modeli yoktur; puan ve gerekçeleri süreç başına gösterilir.
-9. OpSec Meta Veri Temizleyici: JPEG ve PNG dosyalarından EXIF/meta veriyi kayıpsız siler (progresif JPEG'lerin her taraması dahil; görüntü sonundan sonraki veriler atılır). Panele sürükle-bırak, dosya seçici ve İndirilenler klasörünü toplu temizleme.
+9. Kalıcılık ve Eklenti Tedarik Zinciri FIM: SSH `authorized_keys`/`config`, kullanıcı birim dosyaları, Hyprland `exec`/`exec-once` satırları, başlangıç dosyaları, `/etc/ld.so.preload` ve Omarchy eklenti manifest/QML dosyaları için SHA-256 taban doğrulaması (`--approve-persistence`).
+10. Çekirdek ve Önyükleme Sertleştirme Stüdyosu: UEFI Secure Boot, TPM 2.0, LUKS/`dm-crypt`, 12 `/proc/sys` ayarı, taint çözümü ve güvenlik duvarı exposure kontrolü ile 0–100 puanlama ve geri alınabilir Polkit uygulama/geri alma (`--apply-hardening`, `--rollback-hardening`).
+11. OpSec Meta Veri Stüdyosu v2: JPEG, PNG, WebP, SVG (aktif `<script`/`javascript:` engelli) ve PDF (`xref` ofsetlerini koruyan) dosyalarından kayıpsız meta veri temizleme ve Wayland pano temizleme (`--scrub-clipboard`).
 
 ---
 
@@ -76,7 +90,7 @@ Kapsamlı bir güvenlik denetiminden çıkan sürüm. Öne çıkanlar (tam liste
 
 - cargo ve rustc (kaynaktan derleme için)
 - quickshell, polkit, libnotify, networkmanager, systemd, nftables, iproute2
-- İsteğe bağlı: arch-audit (CVE verisi), pacman-contrib (`checkupdates`), zenity (dosya seçici)
+- İsteğe bağlı: arch-audit (CVE verisi), pacman-contrib (`checkupdates`), zenity (dosya seçici), wl-clipboard (pano temizleme)
 
 ---
 

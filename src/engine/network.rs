@@ -2,6 +2,32 @@
 
 use super::*;
 
+fn is_loopback_or_unspecified(ip: &str) -> bool {
+    ip.parse::<std::net::IpAddr>()
+        .is_ok_and(|addr| addr.is_loopback() || addr.is_unspecified())
+}
+
+fn classify_outbound_owner(comm: &str, exe_path: Option<&str>) -> Option<&'static str> {
+    let lower_comm = comm.trim().to_ascii_lowercase();
+    let lower_exe = exe_path.map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+    if lower_exe.starts_with("/memfd:") {
+        return Some("fileless /memfd: binary");
+    }
+    if lower_exe.starts_with("/tmp/")
+        || lower_exe.starts_with("/dev/shm/")
+        || lower_exe.starts_with("/var/tmp/")
+    {
+        return Some("volatile path binary (/tmp, /dev/shm, or /var/tmp)");
+    }
+    if matches!(
+        lower_comm.as_str(),
+        "sh" | "bash" | "zsh" | "dash" | "nc" | "netcat" | "ncat" | "socat"
+    ) {
+        return Some("interactive shell or raw socket tool");
+    }
+    None
+}
+
 pub(crate) fn check_network_sockets() -> ModuleStatus {
     let mut total = 0;
     let mut listen = 0;
@@ -98,7 +124,29 @@ pub(crate) fn check_network_sockets() -> ModuleStatus {
             }
         } else if s.is_established() {
             estab += 1;
-            if net::is_suspicious_port(s.remote_port) {
+            let suspicious_port = net::is_suspicious_port(s.remote_port);
+            let owner_reason = if !is_loopback_or_unspecified(&s.remote_ip) {
+                owners.get(&s.inode).and_then(|o| {
+                    let exe = fs::read_link(format!("/proc/{}/exe", o.pid)).ok();
+                    let exe_str = exe.as_ref().and_then(|p| p.to_str());
+                    classify_outbound_owner(&o.name, exe_str).map(|why| {
+                        (
+                            o,
+                            why,
+                            exe_str.map(|e| {
+                                e.chars()
+                                    .filter(|c| !c.is_control())
+                                    .take(80)
+                                    .collect::<String>()
+                            }),
+                        )
+                    })
+                })
+            } else {
+                None
+            };
+
+            if suspicious_port {
                 flagged += 1;
                 alert_items.push(format!(
                     "[ALERT] Outbound C2/Reverse Shell to {}:{} ({}) from {}",
@@ -106,6 +154,19 @@ pub(crate) fn check_network_sockets() -> ModuleStatus {
                     s.remote_port,
                     net::port_service_name(s.remote_port),
                     owner_label(s.inode)
+                ));
+            } else if let Some((owner, why, exe_opt)) = owner_reason {
+                flagged += 1;
+                let exe_hint = exe_opt.map(|e| format!(" [{}]", e)).unwrap_or_default();
+                alert_items.push(format!(
+                    "[ALERT] Suspicious outbound {}:{} ({}) from {} pid {}{}: {}",
+                    s.remote_ip,
+                    s.remote_port,
+                    net::port_service_name(s.remote_port),
+                    owner.name,
+                    owner.pid,
+                    exe_hint,
+                    why
                 ));
             }
             if estab_items.len() < 5 {
@@ -162,5 +223,23 @@ pub(crate) fn check_network_sockets() -> ModuleStatus {
         is_toggleable: false,
         toggle_state: false,
         items,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_classify_outbound_owner_flags_c2_and_volatile() {
+        assert!(classify_outbound_owner("curl", Some("/memfd:stage2 (deleted)")).is_some());
+        assert!(classify_outbound_owner("agent", Some("/tmp/beacon")).is_some());
+        assert!(classify_outbound_owner("agent", Some("/dev/shm/drop")).is_some());
+        assert!(classify_outbound_owner("bash", Some("/usr/bin/bash")).is_some());
+        assert!(classify_outbound_owner("ncat", Some("/usr/bin/ncat")).is_some());
+        assert!(classify_outbound_owner("firefox", Some("/usr/lib/firefox/firefox")).is_none());
+        assert!(is_loopback_or_unspecified("127.0.0.1"));
+        assert!(is_loopback_or_unspecified("::1"));
+        assert!(!is_loopback_or_unspecified("198.51.100.10"));
     }
 }

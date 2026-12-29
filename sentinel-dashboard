@@ -36,7 +36,8 @@ if [ "${SENTINEL_SECURE_ENV:-0}" != "1" ]; then
         XDG_CURRENT_DESKTOP \
         XDG_SESSION_TYPE \
         HYPRLAND_INSTANCE_SIGNATURE \
-        QT_QPA_PLATFORM
+        QT_QPA_PLATFORM \
+        XDG_DOCUMENTS_DIR
     do
         if [ -n "${!opt_var:-}" ]; then
             env_args+=("${opt_var}=${!opt_var}")

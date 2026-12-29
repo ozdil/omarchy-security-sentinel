@@ -11,18 +11,30 @@ All-in-one native cyber defense, hardware integrity, and privacy sentinel plugin
 Author: Ozan Özdil (ozdil)  
 License: MIT  
 Plugin ID: ozdil.security-sentinel  
-Version: 1.6.0 ([changelog](CHANGELOG.md))
+Version: 2.0.0 ([changelog](CHANGELOG.md))
 
 ---
 
 ## Overview
 
-Security Sentinel Hub unifies 9 Linux defense and privacy subsystems into a single high-performance native Rust daemon (`sentinel-engine`) with an integrated, theme-harmonized Omarchy Quickshell dashboard. 
-Fully hardened with HANCORE Military-Grade Security Standards, providing kernel-level zero-trust policies, bounded IPC processes, and real-time hardware integrity validation.
+Security Sentinel Hub unifies 11 Linux defense and privacy subsystems into a single high-performance native Rust daemon (`sentinel-engine`) with an integrated, theme-harmonized 4-tab Omarchy Quickshell dashboard.
+Fully hardened with HANCORE Military-Grade Security Standards, providing kernel-level zero-trust policies, bounded IPC processes, real-time `inotify` FIM, and hardware integrity validation.
 
 ---
 
-## What's New in 1.6.0
+## What's New in 2.0.0
+
+Major v2.0 upgrade (full list in [CHANGELOG.md](CHANGELOG.md)):
+
+- **Real-Time `inotify` FIM**: zero-dependency Linux `inotify` wrapper multiplexed alongside kernel USB uevents via `poll(2)` for instant reaction on canary decoys, SSH configs, shell startup scripts, user unit files, Hyprland configs, autostart entries, Omarchy plugins, and the OmaBlock runtime bridge.
+- **Persistence & Plugin Supply-Chain FIM**: SHA-256 baseline (`persistence_baseline.json`) monitoring SSH `authorized_keys`/`config` (`ProxyCommand`/`LocalCommand`/`PermitLocalCommand` anomalies), user units, Hyprland `exec`/`exec-once` directives, autostart entries, shell startup scripts, `/etc/ld.so.preload`, and Omarchy plugin manifests/QML entry points.
+- **Kernel & Boot Hardening Studio**: deterministic 0–100 Host Hardening Score covering UEFI Secure Boot, TPM 2.0, LUKS/`dm-crypt`, 12 desktop-safe `/proc/sys` controls, kernel taint decoding, and firewall exposure, with reversible Polkit apply/rollback.
+- **Process Lineage, `/memfd:`, C2 Correlation & Brute-Force Quarantine**: 6-hop parent lineage walking with cycle guard, fileless `/memfd:` detection, redacted `LD_PRELOAD` checks, suspicious browser/viewer child spawns, outbound C2 process owner correlation (including port 443/80), and `>= 5` failed-login remote IP quarantine.
+- **SHA-256 Hash-Chained Incident Timeline & OmaBlock v2.0 Threat Bridge**: append-only deduplicated `incidents.jsonl` ledger with chain verification, Markdown/JSON forensic export, and safe read-only ingestion from OmaBlock v2.0 (`threat_events.jsonl` and `posture.json`).
+- **OpSec Studio v2**: lossless WebP, SVG (blocks `<script`/`javascript:`), PDF (exact byte-length `xref`-safe scrubbing), and Wayland clipboard image scrubbing.
+- **4-Tab Omarchy 4.6 UI**: Overview (11 modules), Timeline, Hardening & FIM, and OpSec Studio in both `Panel.qml` and standalone `qml/MainWindow.qml`.
+
+### 1.6.0
 
 Omarchy 4.6 / Qt 6.12 compatibility, vertical bar polish, and additional Rust security hardening (full list in [CHANGELOG.md](CHANGELOG.md)):
 
@@ -68,7 +80,9 @@ Each subsystem features an interactive inspection menu:
 6. DNS Leak Guard (DoT): Native integration with `/usr/bin/omarchy-dns`, featuring an interactive toggle to enable Cloudflare DNS-over-TLS (1.1.1.1, opportunistic mode in systemd-resolved). A custom resolver set with `omarchy dns Custom` is reported as such and never overwritten.
 7. Ghost MAC (Wi-Fi Randomizer): NetworkManager integration (`nmcli`) featuring an interactive toggle enforcing per-connection randomized MAC addressing and triggering live interface re-association to cloak hardware vendor fingerprints.
 8. Process Behavior Heuristics ("AI Behavioral Threat Shield"): rule-based scoring of every process: execution from writable paths such as `/tmp`, reverse-shell and miner command-line signatures, high-entropy arguments, and padded (over 64 KiB) command lines. There is no machine-learning model; the score and its reasons are shown per process, with Freeze/Kill actions.
-9. OpSec Metadata Scrubber: Lossless in-memory JPEG and PNG metadata and EXIF stripper (every scan of progressive JPEGs; anything after the end of the image is dropped). Supports panel drag-and-drop, native file picker dialog, and batch cleaning for downloads.
+9. Persistence & Plugin Supply-Chain FIM: SHA-256 baseline (`persistence_baseline.json`, mode 0600) monitoring SSH `authorized_keys`/`config`, user unit files, Hyprland `exec`/`exec-once` directives, autostart entries, shell startup scripts, `/etc/ld.so.preload`, and Omarchy plugin manifests/QML entry points.
+10. Kernel & Boot Hardening Studio: deterministic 0–100 Host Hardening Score covering UEFI Secure Boot, TPM 2.0, LUKS/`dm-crypt`, 12 `/proc/sys` controls, kernel taint decoding, and firewall vs wildcard TCP listener exposure, with reversible Polkit apply/rollback (`--apply-hardening`, `--rollback-hardening`).
+11. OpSec Metadata Studio v2: lossless in-memory JPEG, PNG, WebP, SVG (blocks active `<script`/`javascript:`), and PDF (`xref`-preserving `/Info` & XMP scrub) metadata stripper, plus Wayland clipboard image scrubbing (`--scrub-clipboard`).
 
 ---
 
@@ -80,7 +94,7 @@ Each subsystem features an interactive inspection menu:
 - networkmanager (nmcli, for MAC address management)
 - systemd (journalctl, for authentication log monitoring; the user needs the `systemd-journal`, `wheel` or `adm` group to see system logs)
 - nftables and iproute2 (network quarantine, blackout and socket sever)
-- Optional: arch-audit (CVE data), pacman-contrib (`checkupdates`), zenity (file picker)
+- Optional: arch-audit (CVE data), pacman-contrib (`checkupdates`), zenity (file picker), wl-clipboard (clipboard scrubbing)
 
 ---
 
@@ -102,7 +116,7 @@ cargo build --release --locked
 install -m 755 target/release/sentinel-engine ./sentinel-engine
 ```
 
-Actions on processes you do not own, USB blocking and the network killswitch need the root-owned engine and polkit policy (the package installs both). For a source install:
+Actions on processes you do not own, USB blocking, sysctl hardening and the network killswitch need the root-owned engine and polkit policy (the package installs both). For a source install:
 ```bash
 sudo install -Dm755 target/release/sentinel-engine /usr/bin/sentinel-engine
 sudo install -Dm644 assets/io.omarchy.sentinel.policy /usr/share/polkit-1/actions/io.omarchy.sentinel.policy
@@ -142,12 +156,28 @@ sentinel-engine
 # Run status check for bar widget
 sentinel-engine --status
 
-# Output machine-readable JSON telemetry
+# Output machine-readable JSON telemetry (also syncs timeline & OmaBlock bridge)
 sentinel-engine --json
 
-# Background monitor (started by the panel): reacts to USB hot-plug via kernel
-# uevents within a second and keeps $XDG_RUNTIME_DIR/omarchy-security-sentinel/report.json fresh
+# Background monitor (started by the panel): reacts to USB hot-plug and inotify FIM
 sentinel-engine --daemon
+
+# Incident timeline & forensic export
+sentinel-engine --timeline
+sentinel-engine --verify-timeline
+sentinel-engine --export-report ~/Documents/sentinel-report.md
+
+# Persistence baseline approval & kernel hardening
+sentinel-engine --approve-persistence
+sentinel-engine --apply-hardening
+sentinel-engine --rollback-hardening
+
+# Quarantine brute-force remote IP
+sentinel-engine --quarantine-ip 203.0.113.42
+
+# OpSec Studio v2 scrubbing
+sentinel-engine --scrub-file ~/Downloads/photo.webp
+sentinel-engine --scrub-clipboard
 ```
 
 ---

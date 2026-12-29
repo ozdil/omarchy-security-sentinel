@@ -24,10 +24,119 @@ extern "C" {
     fn getppid() -> i32;
 }
 
-/// Long-running monitor started by the panel: reacts to USB hot-plug within a second
-/// and keeps `report.json` fresh so the UI does not spawn a full scan every 20 s.
-/// Runs inside the graphical session (not as a systemd service) so polkit's
-/// `allow_active` still applies to the pkexec prompts armor de-authorization needs.
+const DAEMON_FIM_SETTLE: Duration = Duration::from_millis(500);
+const DAEMON_FIM_MAX_DELAY: Duration = Duration::from_secs(2);
+
+fn register_fim_watches(watch: &mut sentinel_engine::inotify_watch::InotifyWatch) {
+    let state_dir = get_state_dir();
+    let decoy = get_runtime_dir()
+        .unwrap_or_else(|| state_dir.clone())
+        .join("canary.decoy.token");
+    for file in [
+        decoy,
+        state_dir.join("canary.token"),
+        state_dir.join("canary.sha256"),
+        PathBuf::from("/etc/ld.so.preload"),
+    ] {
+        if file.exists() && !watch.has_path(&file) {
+            let _ = watch.add_default_watch(&file);
+        }
+    }
+
+    if let Some(omablock_rt) = omablock_runtime_dir() {
+        if omablock_rt.is_dir() && !watch.has_path(&omablock_rt) {
+            let _ = watch.add_default_watch(&omablock_rt);
+        }
+    }
+
+    if let Some(home) = env::var("HOME")
+        .ok()
+        .filter(|h| h.starts_with('/'))
+        .map(PathBuf::from)
+    {
+        for rc in [".bashrc", ".zshrc", ".profile", ".bash_profile"] {
+            let p = home.join(rc);
+            if p.exists() && !watch.has_path(&p) {
+                let _ = watch.add_default_watch(&p);
+            }
+        }
+        for dir in [
+            home.join(".ssh"),
+            home.join(".config/systemd/user"),
+            home.join(".config/hypr"),
+            home.join(".config/autostart"),
+            home.join(".config/omarchy/plugins"),
+        ] {
+            if dir.is_dir() && !watch.has_path(&dir) {
+                let _ = watch.add_default_watch(&dir);
+            }
+        }
+        if let Ok(rd) = fs::read_dir(home.join(".config/omarchy/plugins")) {
+            for entry in rd.flatten().take(64) {
+                let p = entry.path();
+                if let Ok(meta) = fs::symlink_metadata(&p) {
+                    if meta.file_type().is_dir()
+                        && !meta.file_type().is_symlink()
+                        && !watch.has_path(&p)
+                    {
+                        let _ = watch.add_default_watch(&p);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_relevant_fim_event(
+    watch: &sentinel_engine::inotify_watch::InotifyWatch,
+    ev: &sentinel_engine::inotify_watch::InotifyEvent,
+) -> bool {
+    if ev.is_overflow() || ev.is_self_removed() {
+        return true;
+    }
+    let Some(path) = watch.path_for_wd(ev.wd) else {
+        return true;
+    };
+    let name = ev.name.as_deref().unwrap_or("");
+    if name.starts_with(".tmp_") {
+        return false;
+    }
+    let path_str = path.to_string_lossy();
+    if path_str.ends_with("/.ssh") {
+        return name.is_empty() || name == "authorized_keys" || name == "config";
+    }
+    if path_str.ends_with("/.config/systemd/user") {
+        return name.is_empty()
+            || name.ends_with(".service")
+            || name.ends_with(".timer")
+            || name.ends_with(".socket");
+    }
+    if path_str.ends_with("/.config/hypr") {
+        return name.is_empty() || name.ends_with(".conf");
+    }
+    if path_str.ends_with("/.config/autostart") {
+        return name.is_empty() || name.ends_with(".desktop");
+    }
+    if path_str.contains("/.config/omarchy/plugins") {
+        return name.is_empty()
+            || name == "manifest.json"
+            || name.ends_with(".qml")
+            || ev.mask
+                & (sentinel_engine::inotify_watch::IN_CREATE
+                    | sentinel_engine::inotify_watch::IN_DELETE
+                    | sentinel_engine::inotify_watch::IN_MOVED_TO)
+                != 0;
+    }
+    if path_str.ends_with("/omablock") || path_str.ends_with("/omablock/runtime") {
+        return name.is_empty() || name == "threat_events.jsonl" || name == "posture.json";
+    }
+    true
+}
+
+/// Long-running monitor started by the panel: reacts to USB hot-plug and FIM/bridge
+/// changes within a second and keeps `report.json` fresh so the UI does not spawn a
+/// full scan every 20 s. Runs inside the graphical session (not as a systemd service)
+/// so polkit's `allow_active` still applies to the pkexec prompts armor needs.
 pub(crate) fn run_daemon() -> i32 {
     let Some(runtime_dir) = get_runtime_dir() else {
         eprintln!("sentinel daemon: XDG_RUNTIME_DIR is unavailable");
@@ -73,9 +182,22 @@ pub(crate) fn run_daemon() -> i32 {
         }
     };
 
+    let mut inotify = match sentinel_engine::inotify_watch::InotifyWatch::open() {
+        Ok(mut w) => {
+            register_fim_watches(&mut w);
+            Some(w)
+        }
+        Err(e) => {
+            eprintln!(
+                "sentinel daemon: inotify unavailable ({}), relying on periodic scans",
+                e
+            );
+            None
+        }
+    };
+
     // Report building runs on its own thread: checkupdates and arch-audit can take
-    // many seconds, and USB events must keep being handled meanwhile. Each job is the
-    // latest BadUSB module; the worker skips stale ones queued while it was busy.
+    // many seconds, and USB / inotify events must keep being handled meanwhile.
     let (report_tx, report_rx) = std::sync::mpsc::channel::<ModuleStatus>();
     std::thread::spawn(move || {
         let mut integrity_hash = String::new();
@@ -90,15 +212,18 @@ pub(crate) fn run_daemon() -> i32 {
                     .unwrap_or_else(|_| "UNVERIFIED".to_string());
                 integrity_at = Some(now);
             }
-            write_report_cache(&assemble_report(badusb, integrity_hash.clone()));
+            let _ = ingest_omablock_events();
+            let report = assemble_report(badusb, integrity_hash.clone());
+            sync_from_report(&report);
+            write_report_cache(&report);
         }
     });
 
     let mut next_report = Instant::now();
     let mut usb_check_at: Option<Instant> = None;
-    // First USB event of the current burst: later events push the check back by the
-    // settle time, but never past DAEMON_USB_MAX_DELAY after the first one
+    let mut fim_check_at: Option<Instant> = None;
     let mut burst_start: Option<Instant> = None;
+    let mut fim_burst_start: Option<Instant> = None;
     let mut enumeration_rechecks = 0u32;
     let mut notified: HashSet<String> = HashSet::new();
     let mut usb_signature = usb_device_signature();
@@ -106,8 +231,14 @@ pub(crate) fn run_daemon() -> i32 {
     loop {
         let now = Instant::now();
         let usb_due = usb_check_at.is_some_and(|t| t <= now);
-        if usb_due || next_report <= now {
+        let fim_due = fim_check_at.is_some_and(|t| t <= now);
+        if usb_due || fim_due || next_report <= now {
             burst_start = None;
+            fim_burst_start = None;
+            fim_check_at = None;
+            if let Some(w) = inotify.as_mut() {
+                register_fim_watches(w);
+            }
             let scan = scan_badusb();
             notify_new_untrusted_usb(&scan.untrusted, &scan.blocked, &mut notified);
             usb_check_at = if scan.pending_enumeration
@@ -127,28 +258,68 @@ pub(crate) fn run_daemon() -> i32 {
             continue;
         }
 
-        let deadline = usb_check_at.map_or(next_report, |t| t.min(next_report));
+        let mut deadline = next_report;
+        if let Some(t) = usb_check_at {
+            deadline = deadline.min(t);
+        }
+        if let Some(t) = fim_check_at {
+            deadline = deadline.min(t);
+        }
         let wait = deadline.saturating_duration_since(now);
-        let usb_changed = match &uevents {
-            Some(sock) => {
-                let (events, lost) = sock.wait_lossy(wait);
-                lost || events
-                    .iter()
-                    .any(|ev| ev.is_usb_arrival() || ev.is_usb_removal())
-            }
-            None => {
-                std::thread::sleep(wait.min(DAEMON_USB_POLL_FALLBACK));
+        let mut usb_changed = false;
+        let mut fim_changed = false;
+
+        let uevent_fd = uevents.as_ref().map(|s| s.fd());
+        let inotify_fd = inotify.as_ref().map(|w| w.fd());
+        if uevent_fd.is_some() || inotify_fd.is_some() {
+            let poll_wait = if uevent_fd.is_none() {
+                wait.min(DAEMON_USB_POLL_FALLBACK)
+            } else {
+                wait
+            };
+            let (uev_ready, ino_ready) =
+                sentinel_engine::uevent::poll_two(uevent_fd, inotify_fd, poll_wait);
+            if uev_ready {
+                if let Some(sock) = &uevents {
+                    let (events, lost) = sock.drain_lossy();
+                    usb_changed = lost
+                        || events
+                            .iter()
+                            .any(|ev| ev.is_usb_arrival() || ev.is_usb_removal());
+                }
+            } else if uevent_fd.is_none() {
                 let sig = usb_device_signature();
-                let changed = sig != usb_signature;
+                usb_changed = sig != usb_signature;
                 usb_signature = sig;
-                changed
             }
-        };
+            if ino_ready {
+                if let Some(w) = inotify.as_mut() {
+                    let (events, lost) = w.read_events();
+                    if lost || events.iter().any(|ev| is_relevant_fim_event(w, ev)) {
+                        fim_changed = true;
+                    }
+                    if events.iter().any(|ev| ev.is_self_removed()) {
+                        register_fim_watches(w);
+                    }
+                }
+            }
+        } else {
+            std::thread::sleep(wait.min(DAEMON_USB_POLL_FALLBACK));
+            let sig = usb_device_signature();
+            usb_changed = sig != usb_signature;
+            usb_signature = sig;
+        }
+
         if usb_changed {
             let now = Instant::now();
             let first = *burst_start.get_or_insert(now);
             usb_check_at = Some((now + DAEMON_USB_SETTLE).min(first + DAEMON_USB_MAX_DELAY));
             enumeration_rechecks = 0;
+        }
+        if fim_changed {
+            let now = Instant::now();
+            let first = *fim_burst_start.get_or_insert(now);
+            fim_check_at = Some((now + DAEMON_FIM_SETTLE).min(first + DAEMON_FIM_MAX_DELAY));
         }
     }
 }

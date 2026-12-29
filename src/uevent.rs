@@ -124,6 +124,10 @@ impl UEventSocket {
         Ok(Self { fd })
     }
 
+    pub fn fd(&self) -> i32 {
+        self.fd
+    }
+
     /// Waits up to `timeout` for events and returns everything currently queued.
     pub fn wait(&self, timeout: Duration) -> Vec<UEvent> {
         self.wait_lossy(timeout).0
@@ -133,18 +137,17 @@ impl UEventSocket {
     /// overflows the socket buffer (ENOBUFS) drops messages, and the caller must then
     /// assume anything, a USB arrival included, may have happened.
     pub fn wait_lossy(&self, timeout: Duration) -> (Vec<UEvent>, bool) {
+        let (ready, _) = poll_two(Some(self.fd), None, timeout);
+        if !ready {
+            return (Vec::new(), false);
+        }
+        self.drain_lossy()
+    }
+
+    /// Drains all currently queued uevent datagrams without blocking.
+    pub fn drain_lossy(&self) -> (Vec<UEvent>, bool) {
         let mut events = Vec::new();
         let mut lost = false;
-        let mut pfd = PollFd {
-            fd: self.fd,
-            events: POLLIN,
-            revents: 0,
-        };
-        let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
-        // SAFETY: one valid pollfd
-        if unsafe { poll(&mut pfd, 1, ms) } <= 0 {
-            return (events, false);
-        }
         let mut buf = vec![0u8; 16 * 1024];
         loop {
             // SAFETY: buf is valid for buf.len() bytes
@@ -166,6 +169,33 @@ impl UEventSocket {
         }
         (events, lost)
     }
+}
+
+/// Multiplexes up to two readable descriptors with a single `poll(2)` call.
+/// Returns `(fd1_ready, fd2_ready)`.
+pub fn poll_two(fd1: Option<i32>, fd2: Option<i32>, timeout: Duration) -> (bool, bool) {
+    let mut pfds = [
+        PollFd {
+            fd: fd1.unwrap_or(-1),
+            events: if fd1.is_some() { POLLIN } else { 0 },
+            revents: 0,
+        },
+        PollFd {
+            fd: fd2.unwrap_or(-1),
+            events: if fd2.is_some() { POLLIN } else { 0 },
+            revents: 0,
+        },
+    ];
+    let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+    // SAFETY: pfds points to a valid two-element array of PollFd; negative fds are ignored by poll(2).
+    let ret = unsafe { poll(pfds.as_mut_ptr(), pfds.len(), ms) };
+    if ret <= 0 {
+        return (false, false);
+    }
+    (
+        fd1.is_some() && pfds[0].revents != 0,
+        fd2.is_some() && pfds[1].revents != 0,
+    )
 }
 
 impl Drop for UEventSocket {

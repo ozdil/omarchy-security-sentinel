@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "ozdil.security-sentinel",
   "name": "Security Sentinel",
-  "version": "1.6.0",
+  "version": "2.0.0",
   "author": "Ozan Özdil (ozdil)",
   "license": "MIT",
-  "description": "Unified cyber security sentinel for Omarchy Linux: BadUSB hardware guard, kernel integrity auditor, and zero-trust privacy monitor.",
+  "description": "Unified cyber security sentinel for Omarchy Linux: BadUSB hardware guard, kernel hardening studio, persistence FIM, hash-chained incident timeline, OpSec Studio v2, and OmaBlock v2.0 threat bridge.",
   "kinds": [
     "bar-widget"
   ],
@@ -15,7 +15,7 @@
   },
   "barWidget": {
     "displayName": "Security Sentinel",
-    "description": "Cyber security sentinel: BadUSB hardware guard, kernel integrity, and privacy monitor.",
+    "description": "Cyber security sentinel v2.0: hardening studio, persistence FIM, incident timeline, OpSec Studio, and BadUSB guard.",
     "category": "System",
     "allowMultiple": false,
     "defaultSection": "right",

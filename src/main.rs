@@ -186,14 +186,112 @@ fn main() {
     }
 
     // Kernel quarantine IP
-    if let Some(pos) =
-        matches!(cmd, "--kernel-quarantine-ip" | "kernel-quarantine-ip").then_some(1usize)
+    if let Some(pos) = matches!(
+        cmd,
+        "--kernel-quarantine-ip" | "kernel-quarantine-ip" | "--quarantine-ip" | "quarantine-ip"
+    )
+    .then_some(1usize)
     {
         if let Some(ip) = args.get(pos + 1) {
             print_intervention(&kernel::kernel_quarantine_ip(ip));
         }
         eprintln!("Error: IP address required for quarantine");
         std::process::exit(1);
+    }
+
+    if matches!(cmd, "--apply-hardening" | "apply-hardening") {
+        print_intervention(&kernel::kernel_apply_sysctl_hardening());
+    }
+
+    if matches!(cmd, "--rollback-hardening" | "rollback-hardening") {
+        print_intervention(&kernel::kernel_rollback_sysctl_hardening());
+    }
+
+    if matches!(cmd, "--approve-persistence" | "approve-persistence") {
+        match approve_persistence() {
+            Ok(files) => {
+                let payload = serde_json::json!({
+                    "success": true,
+                    "files": files,
+                    "message": format!("Persistence baseline approved ({} files)", files),
+                });
+                println!("{}", payload);
+                return;
+            }
+            Err(e) => {
+                let payload = serde_json::json!({
+                    "success": false,
+                    "message": e,
+                });
+                println!("{}", payload);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if matches!(cmd, "--timeline" | "timeline") {
+        let _ = ingest_omablock_events();
+        let (records, verified, anchor_ok) = load_timeline_in(&get_state_dir());
+        let payload = serde_json::json!({
+            "verified": verified,
+            "anchor_ok": anchor_ok,
+            "count": records.len(),
+            "records": records,
+        });
+        match serde_json::to_string(&payload) {
+            Ok(json) => println!("{}", json),
+            Err(e) => {
+                eprintln!("Error serializing timeline: {}", e);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if matches!(cmd, "--verify-timeline" | "verify-timeline") {
+        let (records, verified, anchor_ok) = load_timeline_in(&get_state_dir());
+        let payload = serde_json::json!({
+            "verified": verified,
+            "anchor_ok": anchor_ok,
+            "count": records.len(),
+        });
+        println!("{}", payload);
+        std::process::exit(if verified { 0 } else { 1 });
+    }
+
+    if matches!(cmd, "--export-report" | "export-report") {
+        let Some(dest_str) = args.get(2) else {
+            let payload = serde_json::json!({
+                "success": false,
+                "message": "Output path required for --export-report",
+            });
+            println!("{}", payload);
+            std::process::exit(1);
+        };
+        let _ = ingest_omablock_events();
+        let report = build_report();
+        sync_from_report(&report);
+        let (records, verified, _) = load_timeline_in(&get_state_dir());
+        match export_report(Path::new(dest_str), &report, &records, verified) {
+            Ok(format_name) => {
+                let payload = serde_json::json!({
+                    "success": true,
+                    "path": dest_str,
+                    "format": format_name,
+                    "message": format!("Exported {} report to {}", format_name, dest_str),
+                });
+                println!("{}", payload);
+                return;
+            }
+            Err(e) => {
+                let payload = serde_json::json!({
+                    "success": false,
+                    "message": e,
+                });
+                println!("{}", payload);
+                std::process::exit(1);
+            }
+        }
     }
 
     if matches!(cmd, "--toggle-ghost-mac") {
@@ -221,48 +319,156 @@ fn main() {
         return;
     }
 
+    if matches!(cmd, "--scrub-clipboard" | "scrub-clipboard") {
+        match scrub_clipboard() {
+            Ok((mime, before, after, removed)) => {
+                let msg = format!(
+                    "Scrubbed clipboard {} ({} -> {} bytes, -{} bytes)",
+                    mime, before, after, removed
+                );
+                notify_desktop("OpSec Studio", &msg, false);
+                let payload = serde_json::json!({
+                    "success": true,
+                    "mime": mime,
+                    "bytes_before": before,
+                    "bytes_after": after,
+                    "bytes_removed": removed,
+                    "message": msg,
+                });
+                println!("{}", payload);
+                return;
+            }
+            Err(e) => {
+                let payload = serde_json::json!({
+                    "success": false,
+                    "message": e,
+                });
+                println!("{}", payload);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if matches!(cmd, "--scrub-file" | "scrub-file") {
+        let Some(f_str) = args.get(2) else {
+            let payload = serde_json::json!({
+                "success": false,
+                "message": "File path required for --scrub-file",
+            });
+            println!("{}", payload);
+            std::process::exit(1);
+        };
+        match clean_file_detailed(Path::new(f_str)) {
+            Ok((before, after)) => {
+                let removed = before.saturating_sub(after);
+                let msg = format!(
+                    "Scrubbed {} ({} -> {} bytes, -{} bytes)",
+                    f_str, before, after, removed
+                );
+                let payload = serde_json::json!({
+                    "success": true,
+                    "path": f_str,
+                    "bytes_before": before,
+                    "bytes_after": after,
+                    "bytes_removed": removed,
+                    "message": msg,
+                });
+                println!("{}", payload);
+                return;
+            }
+            Err(e) => {
+                let payload = serde_json::json!({
+                    "success": false,
+                    "message": e,
+                });
+                println!("{}", payload);
+                std::process::exit(1);
+            }
+        }
+    }
+
     if matches!(cmd, "--scrub-downloads") {
         let count = scrub_downloads();
         if count > 0 {
             notify_desktop(
                 "OpSec Cleaner",
-                &format!("EXIF metadata stripped from {} images in Downloads.", count),
+                &format!("Metadata stripped from {} files in Downloads.", count),
                 false,
             );
         } else {
             notify_desktop(
                 "OpSec Cleaner",
-                "No images needing metadata scrubbing found in Downloads.",
+                "No files needing metadata scrubbing found in Downloads.",
                 false,
             );
         }
-        println!("Cleaned {} image files in Downloads", count);
+        println!("Cleaned {} files in Downloads", count);
         return;
     }
 
     if let Some(pos) = matches!(cmd, "--clean-files").then_some(1usize) {
         let files = &args[pos + 1..];
-        let mut cleaned = 0;
+        let mut cleaned = 0usize;
+        let mut total_before = 0usize;
+        let mut total_after = 0usize;
+        let mut last_err = String::new();
         for f_str in files {
             let p = Path::new(f_str);
-            if clean_file(p).is_ok() {
-                cleaned += 1;
+            match clean_file_detailed(p) {
+                Ok((before, after)) => {
+                    cleaned += 1;
+                    total_before = total_before.saturating_add(before);
+                    total_after = total_after.saturating_add(after);
+                }
+                Err(e) => last_err = e,
             }
         }
+        let removed = total_before.saturating_sub(total_after);
         if cleaned > 0 {
-            notify_desktop(
-                "OpSec Cleaner",
-                &format!("Stripped EXIF and metadata from {} files.", cleaned),
-                false,
+            let msg = format!(
+                "Scrubbed {} file(s) ({} -> {} bytes, -{} bytes)",
+                cleaned, total_before, total_after, removed
             );
+            notify_desktop("OpSec Studio", &msg, false);
+            let payload = serde_json::json!({
+                "success": true,
+                "cleaned": cleaned,
+                "bytes_before": total_before,
+                "bytes_after": total_after,
+                "bytes_removed": removed,
+                "message": msg,
+            });
+            println!("{}", payload);
+            return;
         } else {
-            notify_desktop(
-                "OpSec Cleaner",
-                "No metadata to scrub found in selected files or operation failed.",
-                true,
-            );
+            let msg = if last_err.is_empty() {
+                "No supported files selected".to_string()
+            } else {
+                last_err
+            };
+            notify_desktop("OpSec Studio", &msg, true);
+            let payload = serde_json::json!({
+                "success": false,
+                "cleaned": 0,
+                "message": msg,
+            });
+            println!("{}", payload);
+            std::process::exit(1);
         }
-        println!("Cleaned {} files", cleaned);
+    }
+
+    if matches!(cmd, "--json") {
+        let _ = ingest_omablock_events();
+        let report = build_report();
+        sync_from_report(&report);
+        write_report_cache(&report);
+        match serde_json::to_string(&report) {
+            Ok(json) => println!("{}", json),
+            Err(e) => {
+                eprintln!("Error serializing report: {}", e);
+                std::process::exit(1);
+            }
+        }
         return;
     }
 
@@ -271,8 +477,8 @@ fn main() {
     if matches!(cmd, "--status" | "--bar") {
         let text = "\u{f0483}".to_string();
         let tooltip = format!(
-            "Security Sentinel Hub\nStatus: {}\nThreat Level: {}\nActive Subsystems: {} / {}\n\n[Left Click] Open Security Center",
-            report.overall_status, report.threat_level, report.active_modules, report.active_modules
+            "Security Sentinel Hub\nStatus: {}\nThreat Level: {}\nHardening Score: {}/100\nActive Subsystems: {}\n\n[Left Click] Open Security Center",
+            report.overall_status, report.threat_level, report.hardening_score, report.active_modules
         );
         let out = BarStatus {
             text,
@@ -288,18 +494,6 @@ fn main() {
             Ok(json) => println!("{}", json),
             Err(e) => {
                 eprintln!("Error serializing bar status: {}", e);
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-
-    if matches!(cmd, "--json") {
-        write_report_cache(&report);
-        match serde_json::to_string(&report) {
-            Ok(json) => println!("{}", json),
-            Err(e) => {
-                eprintln!("Error serializing report: {}", e);
                 std::process::exit(1);
             }
         }

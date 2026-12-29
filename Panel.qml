@@ -34,22 +34,60 @@ Panel {
   property string overallStatus: "ENGINE OFFLINE"
   property string threatLevel: "UNKNOWN"
   property int activeCount: 0
-  // Date.now() of the last report that parsed; 0 = none yet
   property double lastReportAt: 0
-  // Why the last report could not be used, shown in the panel
   property string engineError: "Waiting for the first report"
-  // Result of the last action that failed (engine message), cleared on the next one
   property string actionError: ""
+  property string actionSuccess: ""
   readonly property int reportStaleSec: 90
   readonly property bool engineDown: root.threatLevel === "UNKNOWN"
   property int aiThreatScore: 0
   property var aiAnomalies: []
   property var kernelCapabilities: []
   property var modules: []
+  property int hardeningScore: 0
+  property var hardeningChecks: []
+  property var quarantinableIps: []
+  property bool omablockBridgeActive: false
+  property bool omablockLiveDns: false
+  property string omablockBlockingLevel: ""
+  property int omablockActiveRules: 0
+
+  // 4-tab state: 0 = Overview, 1 = Timeline, 2 = Hardening & FIM, 3 = OpSec Studio
+  property int currentTab: 0
+  property bool timelineVerified: true
+  property bool timelineLoaded: false
+  property var timelineRecords: []
+  property string timelineFilter: "ALL"
+
   property string expandedId: ""
   property bool showAboutModal: false
   property int selectedIndex: 0
   property bool cursorActive: false
+
+  readonly property var filteredTimeline: {
+    var out = []
+    if (!root.timelineRecords) return out
+    for (var i = root.timelineRecords.length - 1; i >= 0; i--) {
+      var r = root.timelineRecords[i]
+      if (!r) continue
+      if (root.timelineFilter === "ALL") {
+        out.push(r)
+      } else if (root.timelineFilter === "OMABLOCK") {
+        if (String(r.module || "") === "omablock-bridge") out.push(r)
+      } else if (String(r.severity || "").toUpperCase() === root.timelineFilter) {
+        out.push(r)
+      }
+    }
+    return out
+  }
+
+  readonly property var persistenceModule: {
+    if (!root.modules) return null
+    for (var i = 0; i < root.modules.length; i++) {
+      if (root.modules[i] && root.modules[i].id === "persistence") return root.modules[i]
+    }
+    return null
+  }
 
   readonly property int issueCount: {
     var count = 0
@@ -75,6 +113,15 @@ Panel {
     return home.indexOf("/") === 0 ? home + "/.config" : ""
   }
 
+  readonly property string exportDir: {
+    var docs = Quickshell.env("XDG_DOCUMENTS_DIR") || ""
+    if (docs.indexOf("/") === 0) return docs
+    var st = Quickshell.env("XDG_STATE_HOME") || ""
+    if (st.indexOf("/") === 0) return st + "/omarchy/security-sentinel"
+    var home = Quickshell.env("HOME") || ""
+    return home.indexOf("/") === 0 ? home + "/.local/state/omarchy/security-sentinel" : ""
+  }
+
   readonly property string manifestPath: {
     var p = Qt.resolvedUrl("manifest.json").toString().replace(/^file:\/\//, "")
     try { return decodeURIComponent(p) } catch (e) { return p }
@@ -84,8 +131,8 @@ Panel {
     : ""
 
   property string pluginName: "Security Sentinel"
-  property string pluginVersion: "1.6.0"
-  property string pluginDescription: "Unified cyber security sentinel for Omarchy Linux: BadUSB hardware guard, kernel integrity auditor, and zero-trust privacy monitor."
+  property string pluginVersion: "2.0.0"
+  property string pluginDescription: "Unified cyber security sentinel for Omarchy Linux: BadUSB hardware guard, kernel hardening studio, persistence FIM, hash-chained incident timeline, and OmaBlock v2.0 threat bridge."
   property string pluginAuthor: "Ozan Özdil (ozdil)"
   property string pluginLicense: "MIT"
   property bool pluginVerified: false
@@ -147,12 +194,19 @@ Panel {
       cursorActive = false
       if (panelFlick) panelFlick.contentY = 0
       root.refresh()
+      if (root.currentTab === 1) root.loadTimeline()
       Qt.callLater(function() { keyCatcher.forceActiveFocus() })
     }
   }
 
+  function switchTab(idx) {
+    root.currentTab = idx
+    if (panelFlick) panelFlick.contentY = 0
+    if (idx === 1) root.loadTimeline()
+  }
+
   function ensureCursorVisible() {
-    if (!panelFlick || !cursorActive) return
+    if (!panelFlick || !cursorActive || root.currentTab !== 0) return
     var item = moduleRepeater.itemAt(selectedIndex)
     if (!item) return
     var pt = item.mapToItem(bodyColumn, 0, 0)
@@ -167,6 +221,7 @@ Panel {
   }
 
   function moveCursor(dy) {
+    if (root.currentTab !== 0) return
     if (!cursorActive) {
       cursorActive = true
       selectedIndex = 0
@@ -183,6 +238,7 @@ Panel {
   }
 
   function activateSelected() {
+    if (root.currentTab !== 0) return
     if (!root.modules || root.modules.length === 0) return
     var mod = root.modules[selectedIndex]
     if (!mod) return
@@ -200,8 +256,6 @@ Panel {
     try { return decodeURIComponent(p) } catch (e) { return p }
   }
 
-  // Actions share one Process; queue them so a second click while the first
-  // (e.g. a pkexec prompt) is still running is not silently dropped.
   property var actionQueue: []
 
   function runAction(cmd) {
@@ -216,20 +270,28 @@ Panel {
     actionProc.running = true
   }
 
-  // The engine daemon keeps this report fresh (and reacts to USB hot-plug
-  // within a second); a full --json scan only runs when the cache is stale.
+  function loadTimeline() {
+    if (!timelineProc.running) timelineProc.running = true
+  }
+
+  function exportTimelineReport(ext) {
+    if (root.exportDir === "") {
+      root.actionError = "Export directory unavailable (XDG_DOCUMENTS_DIR / HOME unset)"
+      return
+    }
+    var stamp = Math.floor(Date.now() / 1000)
+    var outPath = root.exportDir + "/sentinel-report-" + stamp + "." + ext
+    root.runAction([root.resolveEnginePath(), "--export-report", outPath])
+  }
+
   readonly property string runtimeDir: {
     var rd = Quickshell.env("XDG_RUNTIME_DIR") || ""
     return rd.indexOf("/") === 0 ? rd : ""
   }
   readonly property string reportCachePath: runtimeDir !== "" ? runtimeDir + "/omarchy-security-sentinel/report.json" : ""
   readonly property int reportMaxAgeSec: 60
-
-  // The engine caps its report well below this; anything larger is refused
-  // whole instead of being cut mid-JSON (which always failed to parse)
   readonly property int reportMaxBytes: 1048576
 
-  // Parses a report; returns null (and records why) when it is unusable
   function parseReport(raw) {
     var text = String(raw || "")
     if (text.length > root.reportMaxBytes) {
@@ -263,12 +325,17 @@ Panel {
     root.aiThreatScore = Number(d.ai_threat_score) || 0
     root.aiAnomalies = d.ai_anomalies || []
     root.kernelCapabilities = d.kernel_capabilities || []
+    root.hardeningScore = Number(d.hardening_score) || 0
+    root.hardeningChecks = d.hardening_checks || []
+    root.quarantinableIps = d.quarantinable_ips || []
+    root.omablockBridgeActive = Boolean(d.omablock_bridge_active)
+    root.omablockLiveDns = Boolean(d.omablock_live_dns)
+    root.omablockBlockingLevel = String(d.omablock_blocking_level || "")
+    root.omablockActiveRules = Number(d.omablock_active_rules) || 0
     root.lastReportAt = Date.now()
     root.engineError = ""
   }
 
-  // A report built before a toggle finished must not flip its switch back;
-  // modules with a toggle in flight keep their optimistic state
   function withPendingToggles(mods) {
     var out = mods.slice()
     for (var i = 0; i < out.length; i++) {
@@ -281,7 +348,6 @@ Panel {
     return out
   }
 
-  // "fresh" (applied), "stale" (valid but old or missing) or "invalid"
   function loadCachedReport(raw) {
     if (String(raw || "") === "") return "stale"
     var d = root.parseReport(raw)
@@ -292,8 +358,6 @@ Panel {
     return "fresh"
   }
 
-  // A scan requested while one runs (e.g. right after an action) is queued,
-  // otherwise the UI would keep showing the pre-action state.
   property bool rescanPending: false
 
   function scanNow() {
@@ -305,7 +369,6 @@ Panel {
   }
 
   function refresh() {
-    // No report for too long: say so instead of showing the last (or no) verdict
     if (root.lastReportAt > 0 && Date.now() - root.lastReportAt > root.reportStaleSec * 1000) {
       root.markEngineError("No report for over " + root.reportStaleSec + " s")
     }
@@ -316,33 +379,48 @@ Panel {
     reportView.reload()
   }
 
-  // The cache is missing or old: the daemon is not running (or died with the
-  // dashboard that owned it). Start ours and scan once meanwhile.
   function cacheIsStale() {
     if (!daemonProc.running) daemonProc.running = true
     root.scanNow()
   }
 
-  // pid:start_time pins the process the report showed; a PID reused since
-  // the scan is refused by the engine instead of being frozen
   function kernelFreezeProcess(pid, startTime) {
     if (!pid) return
     var target = String(pid) + (Number(startTime) > 0 ? ":" + String(startTime) : "")
     root.runAction([root.resolveEnginePath(), "--kernel-freeze", target])
   }
 
+  function quarantineIp(ip) {
+    if (!ip) return
+    root.runAction([root.resolveEnginePath(), "--quarantine-ip", String(ip)])
+  }
+
+  function applyHardening() {
+    root.runAction([root.resolveEnginePath(), "--apply-hardening"])
+  }
+
+  function rollbackHardening() {
+    root.runAction([root.resolveEnginePath(), "--rollback-hardening"])
+  }
+
+  function approvePersistence() {
+    root.runAction([root.resolveEnginePath(), "--approve-persistence"])
+  }
+
+  function scrubClipboard() {
+    root.runAction([root.resolveEnginePath(), "--scrub-clipboard"])
+  }
+
   function toggleExpand(id) {
     expandedId = (expandedId === id ? "" : id)
   }
 
-  // Switches flip immediately; if the engine exits non-zero (nmcli/omarchy-dns
-  // failure, no Wi-Fi) the previous module state is restored at once instead of
-  // showing a state the system is not in until the next scan.
   property var toggleSnapshots: ({})
 
   function optimisticToggle(modId, onSummary, offSummary, proc) {
     if (proc.running) return
     root.actionError = ""
+    root.actionSuccess = ""
     var mods = root.modules.slice()
     for (var i = 0; i < mods.length; i++) {
       if (mods[i].id === modId) {
@@ -392,7 +470,6 @@ Panel {
     root.optimisticToggle("badusb", "Armor Active", "Armor Disabled", toggleUsbArmorProc)
   }
 
-  // Destructive actions need a second click within a few seconds
   property string armedAction: ""
 
   function confirmOrArm(key, action) {
@@ -413,15 +490,11 @@ Panel {
   }
 
   function trustAllUsb() {
-    if (!trustUsbProc.running) {
-      trustUsbProc.running = true
-    }
+    if (!trustUsbProc.running) trustUsbProc.running = true
   }
 
   function resetCanaries() {
-    if (!resetCanariesProc.running) {
-      resetCanariesProc.running = true
-    }
+    if (!resetCanariesProc.running) resetCanariesProc.running = true
   }
 
   function scrubDownloads() {
@@ -429,26 +502,17 @@ Panel {
   }
 
   function openFilePicker() {
-    if (!pickFileProc.running) {
-      pickFileProc.running = true
-    }
+    if (!pickFileProc.running) pickFileProc.running = true
   }
 
   function cleanFiles(fileList) {
     if (fileList && fileList.length > 0) {
       var cmd = [root.resolveEnginePath(), "--clean-files"]
       for (var i = 0; i < fileList.length; i++) {
-        // Entries are already plain filesystem paths (decoded by the drop handler or
-        // printed by zenity). Decoding again would corrupt names containing "%" and
-        // throw URIError on names like "100%.png", aborting the whole batch.
         var f = String(fileList[i] || "")
-        if (f.length > 0) {
-          cmd.push(f)
-        }
+        if (f.length > 0) cmd.push(f)
       }
-      if (cmd.length > 2) {
-        root.runAction(cmd)
-      }
+      if (cmd.length > 2) root.runAction(cmd)
     }
   }
 
@@ -460,6 +524,8 @@ Panel {
       case "cve": return "󰮯"
       case "auth": return "󰌆"
       case "tripwire": return "󰘿"
+      case "persistence": return "󰈙"
+      case "hardening": return "󰒘"
       case "dns": return "󰖂"
       case "ghost_mac": return "󰤨"
       case "opsec": return "󰄄"
@@ -483,9 +549,8 @@ Panel {
 
   Process {
     id: pickFileProc
-    command: ["zenity", "--file-selection", "--multiple", "--separator=\n", "--file-filter=Images | *.jpg *.jpeg *.png *.JPG *.JPEG *.PNG", "--title=OpSec: Select Images to Scrub EXIF"]
+    command: ["zenity", "--file-selection", "--multiple", "--separator=\n", "--file-filter=Supported | *.jpg *.jpeg *.png *.webp *.svg *.pdf *.JPG *.JPEG *.PNG *.WEBP *.SVG *.PDF", "--title=OpSec Studio: Select Files to Scrub Metadata"]
     onExited: function(code) {
-      // Exit code 1 means user cancelled the picker
       if (code !== 0 && code !== 1) {
         root.actionError = "File picker failed (is zenity installed?)"
       }
@@ -494,10 +559,25 @@ Panel {
       waitForEnd: true
       onStreamFinished: {
         var raw = String(text || "").trim()
-        if (raw.length > 0) {
-          // Newline separator: "|" is a legal character in file names
-          var files = raw.split("\n")
-          root.cleanFiles(files)
+        if (raw.length > 0) root.cleanFiles(raw.split("\n"))
+      }
+    }
+  }
+
+  Process {
+    id: timelineProc
+    command: [root.resolveEnginePath(), "--timeline"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try {
+          var d = JSON.parse(String(text || "{}"))
+          root.timelineVerified = d.verified === true
+          root.timelineRecords = d.records || []
+          root.timelineLoaded = true
+        } catch (e) {
+          root.timelineVerified = false
+          root.timelineLoaded = true
         }
       }
     }
@@ -522,8 +602,6 @@ Panel {
     }
   }
 
-  // Single instance per session (flock); a second panel's copy exits at once.
-  // It dies with the shell via PR_SET_PDEATHSIG.
   Process {
     id: daemonProc
     command: [root.resolveEnginePath(), "--daemon"]
@@ -534,8 +612,6 @@ Panel {
     path: root.reportCachePath
     watchChanges: true
     printErrors: false
-    // An invalid cache does not trigger a scan: our own --json run rewrites the
-    // file, which would fire this again and loop on back-to-back full scans
     onLoaded: {
       if (root.loadCachedReport(text()) === "stale") root.cacheIsStale()
     }
@@ -546,25 +622,19 @@ Panel {
   Process {
     id: toggleGhostProc
     command: [root.resolveEnginePath(), "--toggle-ghost-mac"]
-    onExited: function(code) {
-      root.finishToggle("ghost_mac", code)
-    }
+    onExited: function(code) { root.finishToggle("ghost_mac", code) }
   }
 
   Process {
     id: toggleDnsProc
     command: [root.resolveEnginePath(), "--toggle-dns"]
-    onExited: function(code) {
-      root.finishToggle("dns", code)
-    }
+    onExited: function(code) { root.finishToggle("dns", code) }
   }
 
   Process {
     id: toggleUsbArmorProc
     command: [root.resolveEnginePath(), "--toggle-usb-armor"]
-    onExited: function(code) {
-      root.finishToggle("badusb", code)
-    }
+    onExited: function(code) { root.finishToggle("badusb", code) }
   }
 
   Process {
@@ -572,6 +642,7 @@ Panel {
     command: [root.resolveEnginePath(), "--trust-all-usb"]
     onExited: function(code) {
       root.actionError = code !== 0 ? "Trust Devices failed: the USB baseline could not be saved" : ""
+      root.actionSuccess = code === 0 ? "Connected USB devices trusted" : ""
       root.scanNow()
     }
   }
@@ -581,14 +652,13 @@ Panel {
     command: [root.resolveEnginePath(), "--reset-canaries"]
     onExited: function(code) {
       root.actionError = code !== 0 ? "Reset canaries failed" : ""
+      root.actionSuccess = code === 0 ? "Canary tokens reset" : ""
       root.scanNow()
     }
   }
 
   Process {
     id: actionProc
-    // Kernel actions print an InterventionResult and exit 1 when it failed
-    // (cancelled prompt, immune process, PID reused); show its message
     property string output: ""
     property string errorOutput: ""
     stdout: StdioCollector {
@@ -603,20 +673,23 @@ Panel {
       actionProc.output = ""
       actionProc.errorOutput = ""
       root.actionError = ""
+      root.actionSuccess = ""
     }
     onExited: function(code) {
+      var parsedMsg = ""
+      try {
+        var r = JSON.parse(actionProc.output.slice(0, 16384))
+        if (r && r.message) parsedMsg = String(r.message)
+      } catch (e) {}
       if (code !== 0) {
-        var msg = "Action failed"
-        try {
-          var r = JSON.parse(actionProc.output.slice(0, 16384))
-          if (r && r.message) msg = String(r.message)
-        } catch (e) {
-          var errText = actionProc.errorOutput.trim().slice(0, 512)
-          if (errText !== "") msg = errText
-        }
-        root.actionError = msg
+        var msg = parsedMsg !== "" ? parsedMsg : actionProc.errorOutput.trim().slice(0, 512)
+        root.actionError = msg !== "" ? msg : "Action failed"
+      } else {
+        var okText = parsedMsg !== "" ? parsedMsg : actionProc.output.trim().slice(0, 200)
+        if (okText !== "") root.actionSuccess = okText
       }
       root.scanNow()
+      if (root.currentTab === 1) root.loadTimeline()
       root.startNextAction()
     }
   }
@@ -633,6 +706,7 @@ Panel {
     disarmTimer.stop()
     if (stateProc.running) stateProc.running = false
     if (daemonProc.running) daemonProc.running = false
+    if (timelineProc.running) timelineProc.running = false
     if (toggleGhostProc.running) toggleGhostProc.running = false
     if (toggleDnsProc.running) toggleDnsProc.running = false
     if (toggleUsbArmorProc.running) toggleUsbArmorProc.running = false
@@ -651,7 +725,10 @@ Panel {
     fixedWidth: !root.badgeShown && !root.vertical ? (Style.bar.iconSlot || Style.space(28)) : -1
     active: root.threatLevel === "CRITICAL" || root.engineDown
     activeColor: root.urgent
-    tooltipText: "Security Sentinel Hub\nStatus: " + root.overallStatus + "\nThreat Level: " + root.threatLevel
+    tooltipText: "Security Sentinel Hub\nStatus: " + root.overallStatus
+      + "\nThreat Level: " + root.threatLevel
+      + "\nHardening Score: " + root.hardeningScore + "/100"
+      + (root.omablockBridgeActive ? "\nOmaBlock Bridge: Active" : "")
       + (root.engineError !== "" ? "\n" + root.engineError : "")
 
     Text {
@@ -693,23 +770,20 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: keyCatcher
-    contentWidth: panel.fittedContentWidth(Style.space(500))
+    contentWidth: panel.fittedContentWidth(Style.space(540))
     contentHeight: panel.fittedContentHeight(
       root.showAboutModal
         ? Math.max(Style.space(260), aboutColumn.implicitHeight + Style.space(56))
-        : headerArea.implicitHeight + bodyColumn.implicitHeight + footerArea.implicitHeight + panelLayout.spacing * 2 + Style.space(4),
-      Style.space(620)
+        : headerArea.implicitHeight + bodyColumn.implicitHeight + footerArea.implicitHeight + panelLayout.spacing * 2 + Style.space(8),
+      Style.space(640)
     )
 
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
       onCloseRequested: {
-        if (root.showAboutModal) {
-          root.showAboutModal = false
-        } else {
-          root.close()
-        }
+        if (root.showAboutModal) root.showAboutModal = false
+        else root.close()
       }
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onMoveRequested: function(dx, dy) {
@@ -726,9 +800,11 @@ Panel {
           return
         }
         if (root.showAboutModal) return
-        if (t === "r" || t === "R") {
-          root.scanNow()
-        }
+        if (t === "r" || t === "R") root.scanNow()
+        else if (t === "1") root.switchTab(0)
+        else if (t === "2") root.switchTab(1)
+        else if (t === "3") root.switchTab(2)
+        else if (t === "4") root.switchTab(3)
       }
 
       DropArea {
@@ -747,16 +823,12 @@ Panel {
               var rawPath = urlStr.replace(/^file:\/\//, "").split("?")[0].split("#")[0]
               try {
                 var decoded = decodeURIComponent(rawPath)
-                if (decoded.indexOf("/") === 0 && decoded.indexOf("\0") === -1) {
-                  files.push(decoded)
-                }
+                if (decoded.indexOf("/") === 0 && decoded.indexOf("\0") === -1) files.push(decoded)
               } catch (e) {
                 console.warn("Security Sentinel: skipping undecodable drop URL", urlStr)
               }
             }
-            if (files.length > 0) {
-              root.cleanFiles(files)
-            }
+            if (files.length > 0) root.cleanFiles(files)
           }
         }
       }
@@ -765,13 +837,13 @@ Panel {
         id: panelLayout
         anchors.fill: parent
         visible: !root.showAboutModal
-        spacing: Style.space(10)
+        spacing: Style.space(8)
 
-        // ---------- Pinned Header: Hero + Error Toast + Separator ----------
+        // ---------- Pinned Header: Hero + Pills + Tabs + Toast ----------
         Column {
           id: headerArea
           Layout.fillWidth: true
-          spacing: Style.space(10)
+          spacing: Style.space(8)
 
           Item {
             width: parent.width
@@ -793,7 +865,7 @@ Panel {
             Column {
               id: heroLabels
               anchors.left: heroIcon.right
-              anchors.leftMargin: Style.space(14)
+              anchors.leftMargin: Style.space(12)
               anchors.right: parent.right
               anchors.rightMargin: Style.space(4)
               anchors.verticalCenter: parent.verticalCenter
@@ -801,7 +873,7 @@ Panel {
 
               RowLayout {
                 width: parent.width
-                spacing: Style.space(8)
+                spacing: Style.space(6)
 
                 Text {
                   textFormat: Text.PlainText
@@ -830,35 +902,109 @@ Panel {
               Text {
                 width: parent.width
                 textFormat: Text.PlainText
-                text: root.overallStatus.toUpperCase()
+                text: root.overallStatus.toUpperCase() + " · " + root.activeCount + " modules"
                 color: (root.threatLevel === "CRITICAL" || root.engineDown)
                   ? root.urgent
                   : (root.threatLevel === "ELEVATED" ? root.warning : root.textTertiary)
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
                 font.bold: true
-                font.letterSpacing: 1.2
-                elide: Text.ElideRight
-              }
-
-              Text {
-                width: parent.width
-                textFormat: Text.PlainText
-                text: "threat " + root.threatLevel.toLowerCase() + " · " + root.activeCount + " modules"
-                color: root.textTertiary
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption - 1
+                font.letterSpacing: 1.0
                 elide: Text.ElideRight
               }
             }
           }
 
+          // Status Pills: Hardening Score + OmaBlock Threat Bridge
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(6)
+
+            Rectangle {
+              Layout.fillWidth: true
+              implicitHeight: Style.space(26)
+              radius: Style.cornerRadius
+              color: root.subtleFill
+              border.color: root.hardeningScore >= 80 ? root.accent : root.warning
+              border.width: 1
+
+              MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.switchTab(2)
+              }
+
+              Text {
+                anchors.centerIn: parent
+                textFormat: Text.PlainText
+                text: "Hardening " + root.hardeningScore + "/100"
+                color: root.hardeningScore >= 80 ? root.foreground : root.warning
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption - 1
+                font.bold: true
+                elide: Text.ElideRight
+              }
+            }
+
+            Rectangle {
+              Layout.fillWidth: true
+              implicitHeight: Style.space(26)
+              radius: Style.cornerRadius
+              color: root.subtleFill
+              border.color: root.omablockBridgeActive ? root.accent : root.textTertiary
+              border.width: 1
+
+              MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                  root.timelineFilter = "OMABLOCK"
+                  root.switchTab(1)
+                }
+              }
+
+              Text {
+                anchors.centerIn: parent
+                textFormat: Text.PlainText
+                text: root.omablockBridgeActive
+                  ? ("OmaBlock: " + (root.omablockLiveDns ? "Live DNS" : "Active"))
+                  : "OmaBlock: Offline"
+                color: root.omablockBridgeActive ? root.accent : root.textTertiary
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption - 1
+                font.bold: true
+                elide: Text.ElideRight
+              }
+            }
+          }
+
+          // 4-Tab Bar
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(4)
+
+            Repeater {
+              model: ["Overview", "Timeline", "Hardening", "OpSec"]
+              delegate: Button {
+                Layout.fillWidth: true
+                text: String(modelData)
+                bordered: true
+                foreground: root.currentTab === index ? root.accent : root.foreground
+                accent: root.accent
+                fontFamily: root.fontFamily
+                fontSize: Style.font.caption - 1
+                onClicked: root.switchTab(index)
+              }
+            }
+          }
+
+          // Error / Success Toast
           BorderSurface {
-            visible: root.engineError !== "" || root.actionError !== ""
+            visible: root.engineError !== "" || root.actionError !== "" || root.actionSuccess !== ""
             width: parent.width
             radius: Style.cornerRadius
             color: root.subtleFill
-            borderSpec: Border.flat(root.urgent, 1)
+            borderSpec: Border.flat((root.engineError !== "" || root.actionError !== "") ? root.urgent : root.accent, 1)
             implicitHeight: feedbackText.implicitHeight + Style.space(10)
 
             Text {
@@ -870,37 +1016,31 @@ Panel {
               anchors.rightMargin: Style.space(8)
               textFormat: Text.PlainText
               wrapMode: Text.WordWrap
-              text: root.actionError !== "" ? root.actionError : root.engineError
-              color: root.urgent
+              text: root.actionError !== "" ? root.actionError : (root.engineError !== "" ? root.engineError : root.actionSuccess)
+              color: (root.engineError !== "" || root.actionError !== "") ? root.urgent : root.accent
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption - 1
             }
           }
 
-          // ---------- Drop Banner (Visible on Drag) ----------
+          // Drop Banner
           Rectangle {
             visible: dropArea.containsDrag
             width: parent.width
-            height: Style.space(42)
+            height: Style.space(38)
             radius: Style.cornerRadius
             color: root.selectedFill
             border.color: root.accent
             border.width: 1
 
             Text {
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              anchors.leftMargin: Style.space(10)
-              anchors.rightMargin: Style.space(10)
-              horizontalAlignment: Text.AlignHCenter
+              anchors.centerIn: parent
               textFormat: Text.PlainText
-              text: "  Drop images here to strip EXIF & metadata"
+              text: "  Drop JPEG / PNG / WebP / SVG / PDF to scrub metadata"
               color: root.accent
               font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
+              font.pixelSize: Style.font.caption
               font.bold: true
-              elide: Text.ElideRight
             }
           }
 
@@ -910,7 +1050,7 @@ Panel {
           }
         }
 
-        // ---------- Scrollable Subsystems Body ----------
+        // ---------- Scrollable Tab Content ----------
         Flickable {
           id: panelFlick
           Layout.fillWidth: true
@@ -928,308 +1068,690 @@ Panel {
             width: panelFlick.width
             spacing: Style.space(6)
 
-            PanelSectionHeader {
-              text: "SUBSYSTEMS"
-              foreground: root.foreground
-              fontFamily: root.fontFamily
+            // ===== TAB 0: OVERVIEW (All 11 modules) =====
+            Column {
+              visible: root.currentTab === 0
+              width: parent.width
+              spacing: Style.space(6)
+
+              PanelSectionHeader {
+                text: "SUBSYSTEMS (11)"
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+              }
+
+              BorderSurface {
+                visible: !root.modules || root.modules.length === 0
+                width: parent.width
+                radius: Style.cornerRadius
+                color: root.subtleFill
+                borderSpec: Border.flat(root.engineDown ? root.urgent : root.accent, 1)
+                implicitHeight: emptyCol.implicitHeight + Style.space(16)
+
+                Column {
+                  id: emptyCol
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  anchors.leftMargin: Style.space(10)
+                  anchors.rightMargin: Style.space(10)
+                  spacing: Style.space(6)
+
+                  Text {
+                    width: parent.width
+                    textFormat: Text.PlainText
+                    text: root.engineError !== "" ? root.engineError : "Loading security subsystems..."
+                    color: root.textSecondary
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    wrapMode: Text.WordWrap
+                  }
+
+                  Button {
+                    text: "Retry Scan"
+                    iconText: ""
+                    bordered: true
+                    foreground: root.foreground
+                    accent: root.accent
+                    fontFamily: root.fontFamily
+                    fontSize: Style.font.caption
+                    onClicked: root.scanNow()
+                  }
+                }
+              }
+
+              Repeater {
+                id: moduleRepeater
+                model: root.modules
+                delegate: Rectangle {
+                  id: rowDelegate
+                  width: bodyColumn.width
+                  implicitHeight: contentCol.implicitHeight + Style.space(14)
+                  radius: Style.cornerRadius
+                  clip: true
+
+                  readonly property var modData: modelData
+                  readonly property string modId: modData ? String(modData.id || "") : ""
+                  readonly property string modStatus: modData ? String(modData.status || "") : ""
+                  readonly property var modItems: modData && modData.items ? modData.items : []
+                  readonly property bool isToggleable: modData ? Boolean(modData.is_toggleable) : false
+                  readonly property bool isAlert: modStatus === "ALERT"
+                  readonly property bool isWarning: modStatus === "WARNING"
+                  readonly property bool isExpanded: root.expandedId === modId
+                  readonly property bool isKeyboardFocused: root.cursorActive && (index === root.selectedIndex)
+
+                  color: (isExpanded || isKeyboardFocused)
+                    ? root.selectedFill
+                    : (rowMouse.containsMouse ? root.hoverFill : "transparent")
+                  border.color: (isExpanded || isKeyboardFocused) ? root.accent : "transparent"
+                  border.width: 1
+
+                  Column {
+                    id: contentCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.leftMargin: Style.space(10)
+                    anchors.rightMargin: Style.space(10)
+                    spacing: Style.space(6)
+
+                    Item {
+                      width: parent.width
+                      height: headerRow.implicitHeight
+
+                      MouseArea {
+                        id: rowMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.toggleExpand(rowDelegate.modId)
+                      }
+
+                      RowLayout {
+                        id: headerRow
+                        anchors.fill: parent
+                        spacing: Style.space(8)
+
+                        Text {
+                          textFormat: Text.PlainText
+                          text: root.moduleIcon(rowDelegate.modId)
+                          color: rowDelegate.isAlert
+                            ? root.urgent
+                            : (rowDelegate.isWarning ? root.warning : root.foreground)
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.title
+                          Layout.alignment: Qt.AlignVCenter
+                        }
+
+                        ColumnLayout {
+                          Layout.fillWidth: true
+                          Layout.minimumWidth: 0
+                          spacing: Style.space(1)
+
+                          Text {
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText
+                            text: rowDelegate.modData ? String(rowDelegate.modData.name || "--") : "--"
+                            color: root.foreground
+                            font.family: root.fontFamily
+                            font.pixelSize: Style.font.bodySmall
+                            font.bold: true
+                            elide: Text.ElideRight
+                          }
+
+                          Text {
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText
+                            text: rowDelegate.modData ? String(rowDelegate.modData.summary || "--") : "--"
+                            color: rowDelegate.isAlert
+                              ? root.urgent
+                              : (rowDelegate.isWarning ? root.warning : root.textTertiary)
+                            font.family: root.fontFamily
+                            font.pixelSize: Style.font.caption
+                            elide: Text.ElideRight
+                          }
+                        }
+
+                        Loader {
+                          z: 1
+                          Layout.alignment: Qt.AlignVCenter
+                          sourceComponent: rowDelegate.isToggleable ? toggleComp : badgeComp
+                        }
+
+                        Text {
+                          Layout.alignment: Qt.AlignVCenter
+                          textFormat: Text.PlainText
+                          text: rowDelegate.isExpanded ? "" : ""
+                          color: rowDelegate.isExpanded ? root.accent : root.textTertiary
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.bodySmall
+                        }
+                      }
+                    }
+
+                    Column {
+                      visible: rowDelegate.isExpanded
+                      width: parent.width
+                      spacing: Style.space(5)
+
+                      Rectangle {
+                        width: parent.width
+                        height: 1
+                        color: root.subtleFill
+                      }
+
+                      Repeater {
+                        model: rowDelegate.modItems
+                        delegate: RowLayout {
+                          width: parent.width
+                          spacing: Style.space(6)
+
+                          Text {
+                            textFormat: Text.PlainText
+                            text: "·"
+                            color: root.textTertiary
+                            font.family: root.fontFamily
+                            font.pixelSize: Style.font.caption
+                            Layout.alignment: Qt.AlignTop
+                          }
+
+                          Text {
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            textFormat: Text.PlainText
+                            text: String(modelData)
+                            color: root.textSecondary
+                            font.family: root.fontFamily
+                            font.pixelSize: Style.font.caption
+                            wrapMode: Text.WrapAnywhere
+                          }
+                        }
+                      }
+
+                      RowLayout {
+                        visible: rowDelegate.modId === "badusb"
+                          || rowDelegate.modId === "tripwire"
+                          || rowDelegate.modId === "persistence"
+                          || (rowDelegate.modId === "ai_behavior" && root.aiAnomalies.length > 0)
+                        width: parent.width
+                        spacing: Style.space(6)
+
+                        Button {
+                          visible: rowDelegate.modId === "ai_behavior" && root.aiAnomalies.length > 0
+                          Layout.fillWidth: true
+                          readonly property var freezeTarget: root.aiAnomalies.length > 0 ? root.aiAnomalies[0] : null
+                          readonly property bool freezeArmed: freezeTarget !== null && root.armedAction === "freeze:" + freezeTarget.pid
+                          text: !freezeTarget ? "" : (freezeArmed
+                            ? "Confirm freeze PID " + freezeTarget.pid
+                            : "Freeze PID " + freezeTarget.pid)
+                          iconText: "󰟀"
+                          foreground: freezeArmed ? root.urgent : root.foreground
+                          accent: freezeArmed ? root.urgent : root.accent
+                          fontFamily: root.fontFamily
+                          fontSize: Style.font.caption
+                          bordered: true
+                          onClicked: {
+                            if (!freezeTarget) return
+                            var pid = freezeTarget.pid
+                            var start = freezeTarget.start_time
+                            root.confirmOrArm("freeze:" + pid, function() { root.kernelFreezeProcess(pid, start) })
+                          }
+                        }
+
+                        Button {
+                          visible: rowDelegate.modId === "badusb"
+                          text: "Trust connected"
+                          iconText: ""
+                          foreground: root.foreground
+                          accent: root.accent
+                          fontFamily: root.fontFamily
+                          fontSize: Style.font.caption
+                          bordered: true
+                          onClicked: root.trustAllUsb()
+                        }
+
+                        Button {
+                          visible: rowDelegate.modId === "tripwire"
+                          text: "Reset canaries"
+                          iconText: ""
+                          foreground: root.foreground
+                          accent: root.accent
+                          fontFamily: root.fontFamily
+                          fontSize: Style.font.caption
+                          bordered: true
+                          onClicked: root.resetCanaries()
+                        }
+
+                        Button {
+                          visible: rowDelegate.modId === "persistence"
+                          text: "Approve Baseline"
+                          iconText: "󰄬"
+                          foreground: root.foreground
+                          accent: root.accent
+                          fontFamily: root.fontFamily
+                          fontSize: Style.font.caption
+                          bordered: true
+                          onClicked: root.approvePersistence()
+                        }
+                      }
+                    }
+                  }
+
+                  Component {
+                    id: toggleComp
+                    ToggleSwitch {
+                      checked: rowDelegate.modData ? Boolean(rowDelegate.modData.toggle_state) : false
+                      busy: (rowDelegate.modId === "ghost_mac" && toggleGhostProc.running)
+                        || (rowDelegate.modId === "dns" && toggleDnsProc.running)
+                        || (rowDelegate.modId === "badusb" && toggleUsbArmorProc.running)
+                      foreground: root.foreground
+                      accent: root.accent
+                      onToggled: {
+                        if (rowDelegate.modId === "ghost_mac") root.toggleGhostMac()
+                        else if (rowDelegate.modId === "badusb") root.toggleUsbArmor()
+                        else if (rowDelegate.modId === "dns") root.toggleDns()
+                      }
+                    }
+                  }
+
+                  Component {
+                    id: badgeComp
+                    Text {
+                      textFormat: Text.PlainText
+                      text: rowDelegate.modStatus.toLowerCase()
+                      color: rowDelegate.isAlert
+                        ? root.urgent
+                        : (rowDelegate.isWarning ? root.warning : root.textTertiary)
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                      font.bold: rowDelegate.isAlert
+                    }
+                  }
+                }
+              }
             }
 
-            // Empty / loading / error state
-            BorderSurface {
-              visible: !root.modules || root.modules.length === 0
+            // ===== TAB 1: TIMELINE & OMABLOCK BRIDGE =====
+            Column {
+              visible: root.currentTab === 1
               width: parent.width
-              radius: Style.cornerRadius
-              color: root.subtleFill
-              borderSpec: Border.flat(root.engineDown ? root.urgent : root.accent, 1)
-              implicitHeight: emptyCol.implicitHeight + Style.space(16)
+              spacing: Style.space(8)
 
-              Column {
-                id: emptyCol
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                anchors.leftMargin: Style.space(10)
-                anchors.rightMargin: Style.space(10)
+              RowLayout {
+                width: parent.width
+                spacing: Style.space(6)
+
+                Rectangle {
+                  implicitHeight: Style.space(24)
+                  Layout.preferredWidth: chainText.implicitWidth + Style.space(16)
+                  radius: Style.cornerRadius
+                  color: root.subtleFill
+                  border.color: root.timelineVerified ? root.accent : root.urgent
+                  border.width: 1
+
+                  Text {
+                    id: chainText
+                    anchors.centerIn: parent
+                    textFormat: Text.PlainText
+                    text: root.timelineVerified ? "CHAIN VERIFIED" : "CHAIN TAMPERED"
+                    color: root.timelineVerified ? root.accent : root.urgent
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption - 1
+                    font.bold: true
+                  }
+                }
+
+                Item { Layout.fillWidth: true }
+
+                Button {
+                  text: "Export .md"
+                  bordered: true
+                  foreground: root.foreground
+                  accent: root.accent
+                  fontFamily: root.fontFamily
+                  fontSize: Style.font.caption - 1
+                  onClicked: root.exportTimelineReport("md")
+                }
+
+                Button {
+                  text: "Export .json"
+                  bordered: true
+                  foreground: root.foreground
+                  accent: root.accent
+                  fontFamily: root.fontFamily
+                  fontSize: Style.font.caption - 1
+                  onClicked: root.exportTimelineReport("json")
+                }
+              }
+
+              RowLayout {
+                width: parent.width
+                spacing: Style.space(4)
+
+                Repeater {
+                  model: ["ALL", "ALERT", "WARNING", "OMABLOCK"]
+                  delegate: Button {
+                    Layout.fillWidth: true
+                    text: String(modelData)
+                    bordered: true
+                    foreground: root.timelineFilter === modelData ? root.accent : root.foreground
+                    accent: root.accent
+                    fontFamily: root.fontFamily
+                    fontSize: Style.font.caption - 1
+                    onClicked: root.timelineFilter = String(modelData)
+                  }
+                }
+              }
+
+              Text {
+                visible: root.filteredTimeline.length === 0
+                width: parent.width
+                textFormat: Text.PlainText
+                text: root.timelineLoaded ? "No incident records match this filter." : "Loading incident ledger..."
+                color: root.textTertiary
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+
+              Repeater {
+                model: root.filteredTimeline.slice(0, 60)
+                delegate: BorderSurface {
+                  width: bodyColumn.width
+                  radius: Style.cornerRadius
+                  color: root.subtleFill
+                  borderSpec: Border.flat(
+                    (String(modelData.severity || "") === "ALERT" || String(modelData.severity || "") === "CRITICAL")
+                      ? root.urgent
+                      : root.textTertiary,
+                    1
+                  )
+                  implicitHeight: tlCol.implicitHeight + Style.space(12)
+
+                  Column {
+                    id: tlCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.leftMargin: Style.space(8)
+                    anchors.rightMargin: Style.space(8)
+                    spacing: Style.space(2)
+
+                    Text {
+                      width: parent.width
+                      textFormat: Text.PlainText
+                      text: "#" + modelData.seq + " · " + String(modelData.severity || "") + " · " + String(modelData.module || "")
+                      color: (String(modelData.severity || "") === "ALERT" || String(modelData.severity || "") === "CRITICAL")
+                        ? root.urgent
+                        : root.warning
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption - 1
+                      font.bold: true
+                      elide: Text.ElideRight
+                    }
+
+                    Text {
+                      width: parent.width
+                      textFormat: Text.PlainText
+                      text: String(modelData.title || "")
+                      color: root.foreground
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                      wrapMode: Text.WordWrap
+                    }
+
+                    Text {
+                      width: parent.width
+                      textFormat: Text.PlainText
+                      text: String(modelData.timestamp || "") + " — " + String(modelData.detail || "")
+                      color: root.textTertiary
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption - 1
+                      wrapMode: Text.WrapAnywhere
+                    }
+                  }
+                }
+              }
+            }
+
+            // ===== TAB 2: HARDENING & FIM =====
+            Column {
+              visible: root.currentTab === 2
+              width: parent.width
+              spacing: Style.space(8)
+
+              PanelSectionHeader {
+                text: "KERNEL & BOOT HARDENING (" + root.hardeningScore + "/100)"
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+              }
+
+              RowLayout {
+                width: parent.width
+                spacing: Style.space(6)
+
+                Button {
+                  Layout.fillWidth: true
+                  readonly property bool armed: root.armedAction === "apply_hardening"
+                  text: armed ? "Confirm Apply (Polkit)" : "Apply Hardening"
+                  bordered: true
+                  foreground: armed ? root.accent : root.foreground
+                  accent: root.accent
+                  fontFamily: root.fontFamily
+                  fontSize: Style.font.caption
+                  onClicked: root.confirmOrArm("apply_hardening", function() { root.applyHardening() })
+                }
+
+                Button {
+                  Layout.fillWidth: true
+                  readonly property bool armed: root.armedAction === "rollback_hardening"
+                  text: armed ? "Confirm Rollback" : "Rollback"
+                  bordered: true
+                  foreground: armed ? root.urgent : root.foreground
+                  accent: armed ? root.urgent : root.accent
+                  fontFamily: root.fontFamily
+                  fontSize: Style.font.caption
+                  onClicked: root.confirmOrArm("rollback_hardening", function() { root.rollbackHardening() })
+                }
+              }
+
+              Repeater {
+                model: root.hardeningChecks
+                delegate: RowLayout {
+                  width: bodyColumn.width
+                  spacing: Style.space(6)
+
+                  Text {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    textFormat: Text.PlainText
+                    text: String(modelData.key || "")
+                    color: root.textSecondary
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption - 1
+                    elide: Text.ElideRight
+                  }
+
+                  Text {
+                    textFormat: Text.PlainText
+                    text: String(modelData.current || "") + " / " + String(modelData.target || "")
+                    color: modelData.passed ? root.accent : root.warning
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption - 1
+                    font.bold: !modelData.passed
+                  }
+                }
+              }
+
+              PanelSeparator {
+                width: parent.width
+                foreground: root.foreground
+              }
+
+              PanelSectionHeader {
+                text: "PERSISTENCE & PLUGIN FIM"
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+              }
+
+              RowLayout {
+                width: parent.width
                 spacing: Style.space(6)
 
                 Text {
-                  width: parent.width
+                  Layout.fillWidth: true
+                  Layout.minimumWidth: 0
                   textFormat: Text.PlainText
-                  text: root.engineError !== "" ? root.engineError : "Loading security subsystems..."
-                  color: root.textSecondary
+                  text: root.persistenceModule ? String(root.persistenceModule.summary || "") : "Waiting for scan..."
+                  color: root.persistenceModule && root.persistenceModule.status === "ALERT"
+                    ? root.urgent
+                    : (root.persistenceModule && root.persistenceModule.status === "WARNING" ? root.warning : root.textSecondary)
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
                   wrapMode: Text.WordWrap
                 }
 
                 Button {
-                  text: "Retry Scan"
-                  iconText: ""
+                  text: "Approve Baseline"
                   bordered: true
                   foreground: root.foreground
                   accent: root.accent
                   fontFamily: root.fontFamily
-                  fontSize: Style.font.caption
-                  onClicked: root.scanNow()
+                  fontSize: Style.font.caption - 1
+                  onClicked: root.approvePersistence()
+                }
+              }
+
+              PanelSeparator {
+                visible: root.quarantinableIps.length > 0
+                width: parent.width
+                foreground: root.foreground
+              }
+
+              PanelSectionHeader {
+                visible: root.quarantinableIps.length > 0
+                text: "AUTH BRUTE-FORCE QUARANTINE"
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+              }
+
+              Repeater {
+                model: root.quarantinableIps
+                delegate: RowLayout {
+                  width: bodyColumn.width
+                  spacing: Style.space(6)
+
+                  Text {
+                    Layout.fillWidth: true
+                    textFormat: Text.PlainText
+                    text: String(modelData)
+                    color: root.urgent
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                  }
+
+                  Button {
+                    text: "Quarantine IP"
+                    bordered: true
+                    foreground: root.urgent
+                    accent: root.urgent
+                    fontFamily: root.fontFamily
+                    fontSize: Style.font.caption - 1
+                    onClicked: root.quarantineIp(modelData)
+                  }
                 }
               }
             }
 
-            Repeater {
-              id: moduleRepeater
-              model: root.modules
-              delegate: Rectangle {
-                id: rowDelegate
-                width: bodyColumn.width
-                implicitHeight: contentCol.implicitHeight + Style.space(16)
+            // ===== TAB 3: OPSEC STUDIO v2 =====
+            Column {
+              visible: root.currentTab === 3
+              width: parent.width
+              spacing: Style.space(8)
+
+              PanelSectionHeader {
+                text: "OPSEC STUDIO v2"
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+              }
+
+              BorderSurface {
+                width: parent.width
                 radius: Style.cornerRadius
-                clip: true
-
-                readonly property var modData: modelData
-                readonly property string modId: modData ? String(modData.id || "") : ""
-                readonly property string modStatus: modData ? String(modData.status || "") : ""
-                readonly property var modItems: modData && modData.items ? modData.items : []
-                readonly property bool isToggleable: modData ? Boolean(modData.is_toggleable) : false
-                readonly property bool isAlert: modStatus === "ALERT"
-                readonly property bool isWarning: modStatus === "WARNING"
-                readonly property bool isExpanded: root.expandedId === modId
-                readonly property bool isKeyboardFocused: root.cursorActive && (index === root.selectedIndex)
-
-                color: (isExpanded || isKeyboardFocused)
-                  ? root.selectedFill
-                  : (rowMouse.containsMouse ? root.hoverFill : "transparent")
-                border.color: (isExpanded || isKeyboardFocused) ? root.accent : "transparent"
-                border.width: 1
+                color: root.subtleFill
+                borderSpec: Border.flat(root.accent, 1)
+                implicitHeight: opsecInfoCol.implicitHeight + Style.space(20)
 
                 Column {
-                  id: contentCol
+                  id: opsecInfoCol
                   anchors.left: parent.left
                   anchors.right: parent.right
                   anchors.verticalCenter: parent.verticalCenter
                   anchors.leftMargin: Style.space(12)
                   anchors.rightMargin: Style.space(12)
-                  spacing: Style.space(8)
+                  spacing: Style.space(6)
 
-                  // Header Row (Clickable)
-                  Item {
-                    width: parent.width
-                    height: headerRow.implicitHeight
-
-                    MouseArea {
-                      id: rowMouse
-                      anchors.fill: parent
-                      hoverEnabled: true
-                      cursorShape: Qt.PointingHandCursor
-                      onClicked: root.toggleExpand(rowDelegate.modId)
-                    }
-
-                    RowLayout {
-                      id: headerRow
-                      anchors.fill: parent
-                      spacing: Style.space(10)
-
-                      // Module Icon
-                      Text {
-                        textFormat: Text.PlainText
-                        text: root.moduleIcon(rowDelegate.modId)
-                        color: rowDelegate.isAlert
-                          ? root.urgent
-                          : (rowDelegate.isWarning ? root.warning : root.foreground)
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.title
-                        Layout.alignment: Qt.AlignVCenter
-                      }
-
-                      // Title & Summary Column
-                      ColumnLayout {
-                        Layout.fillWidth: true
-                        Layout.minimumWidth: 0
-                        spacing: Style.space(2)
-
-                        Text {
-                          Layout.fillWidth: true
-                          textFormat: Text.PlainText
-                          text: rowDelegate.modData ? String(rowDelegate.modData.name || "--") : "--"
-                          color: root.foreground
-                          font.family: root.fontFamily
-                          font.pixelSize: Style.font.bodySmall
-                          font.bold: true
-                          elide: Text.ElideRight
-                        }
-
-                        Text {
-                          Layout.fillWidth: true
-                          textFormat: Text.PlainText
-                          text: rowDelegate.modData ? String(rowDelegate.modData.summary || "--") : "--"
-                          color: rowDelegate.isAlert
-                            ? root.urgent
-                            : (rowDelegate.isWarning ? root.warning : root.textTertiary)
-                          font.family: root.fontFamily
-                          font.pixelSize: Style.font.caption
-                          elide: Text.ElideRight
-                        }
-                      }
-
-                      // Interactive Control / Status Indicator
-                      Loader {
-                        id: headerLoader
-                        z: 1
-                        Layout.alignment: Qt.AlignVCenter
-                        sourceComponent: rowDelegate.isToggleable ? toggleComp : badgeComp
-                      }
-
-                      // Expand / Collapse Chevron Indicator
-                      Text {
-                        Layout.alignment: Qt.AlignVCenter
-                        textFormat: Text.PlainText
-                        text: rowDelegate.isExpanded ? "" : ""
-                        color: rowDelegate.isExpanded ? root.accent : root.textTertiary
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.bodySmall
-                      }
-                    }
-                  }
-
-                  // Expanded Details Container
-                  Column {
-                    visible: rowDelegate.isExpanded
-                    width: parent.width
-                    spacing: Style.space(6)
-
-                    Rectangle {
-                      width: parent.width
-                      height: 1
-                      color: root.subtleFill
-                    }
-
-                    Text {
-                      visible: rowDelegate.modItems.length === 0
-                      width: parent.width
-                      textFormat: Text.PlainText
-                      text: "No additional details."
-                      color: root.textTertiary
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.caption
-                    }
-
-                    Repeater {
-                      model: rowDelegate.modItems
-                      delegate: RowLayout {
-                        width: parent.width
-                        spacing: Style.space(6)
-
-                        Text {
-                          textFormat: Text.PlainText
-                          text: "·"
-                          color: root.textTertiary
-                          font.family: root.fontFamily
-                          font.pixelSize: Style.font.caption
-                          Layout.alignment: Qt.AlignTop
-                        }
-
-                        Text {
-                          Layout.fillWidth: true
-                          Layout.minimumWidth: 0
-                          textFormat: Text.PlainText
-                          text: String(modelData)
-                          color: root.textSecondary
-                          font.family: root.fontFamily
-                          font.pixelSize: Style.font.caption
-                          wrapMode: Text.WrapAnywhere
-                        }
-                      }
-                    }
-
-                    // Contextual In-Card Actions
-                    RowLayout {
-                      visible: rowDelegate.modId === "badusb"
-                        || rowDelegate.modId === "tripwire"
-                        || (rowDelegate.modId === "ai_behavior" && root.aiAnomalies.length > 0)
-                      width: parent.width
-                      spacing: Style.space(8)
-
-                      Button {
-                        visible: rowDelegate.modId === "ai_behavior" && root.aiAnomalies.length > 0
-                        Layout.fillWidth: true
-                        readonly property var freezeTarget: root.aiAnomalies.length > 0 ? root.aiAnomalies[0] : null
-                        readonly property bool freezeArmed: freezeTarget !== null && root.armedAction === "freeze:" + freezeTarget.pid
-                        text: !freezeTarget ? "" : (freezeArmed
-                          ? "Confirm: freeze " + String(freezeTarget.name || "process") + " (PID " + freezeTarget.pid + ")"
-                          : "Freeze PID " + freezeTarget.pid)
-                        iconText: "󰟀"
-                        foreground: freezeArmed ? root.urgent : root.foreground
-                        accent: freezeArmed ? root.urgent : root.accent
-                        fontFamily: root.fontFamily
-                        fontSize: Style.font.caption
-                        bordered: true
-                        onClicked: {
-                          if (!freezeTarget) return
-                          var pid = freezeTarget.pid
-                          var start = freezeTarget.start_time
-                          root.confirmOrArm("freeze:" + pid, function() { root.kernelFreezeProcess(pid, start) })
-                        }
-                      }
-
-                      Button {
-                        visible: rowDelegate.modId === "badusb"
-                        text: "Trust connected"
-                        iconText: ""
-                        foreground: root.foreground
-                        accent: root.accent
-                        fontFamily: root.fontFamily
-                        fontSize: Style.font.caption
-                        bordered: true
-                        onClicked: root.trustAllUsb()
-                      }
-
-                      Button {
-                        visible: rowDelegate.modId === "tripwire"
-                        text: "Reset canaries"
-                        iconText: ""
-                        foreground: root.foreground
-                        accent: root.accent
-                        fontFamily: root.fontFamily
-                        fontSize: Style.font.caption
-                        bordered: true
-                        onClicked: root.resetCanaries()
-                      }
-                    }
-                  }
-                }
-
-                Component {
-                  id: toggleComp
-                  ToggleSwitch {
-                    checked: rowDelegate.modData ? Boolean(rowDelegate.modData.toggle_state) : false
-                    busy: (rowDelegate.modId === "ghost_mac" && toggleGhostProc.running)
-                      || (rowDelegate.modId === "dns" && toggleDnsProc.running)
-                      || (rowDelegate.modId === "badusb" && toggleUsbArmorProc.running)
-                    foreground: root.foreground
-                    accent: root.accent
-                    onToggled: {
-                      if (rowDelegate.modId === "ghost_mac") {
-                        root.toggleGhostMac()
-                      } else if (rowDelegate.modId === "badusb") {
-                        root.toggleUsbArmor()
-                      } else if (rowDelegate.modId === "dns") {
-                        root.toggleDns()
-                      }
-                    }
-                  }
-                }
-
-                Component {
-                  id: badgeComp
                   Text {
+                    width: parent.width
                     textFormat: Text.PlainText
-                    text: rowDelegate.modStatus.toLowerCase()
-                    color: rowDelegate.isAlert
-                      ? root.urgent
-                      : (rowDelegate.isWarning ? root.warning : root.textTertiary)
+                    text: "Drag & Drop Target"
+                    color: root.foreground
                     font.family: root.fontFamily
-                    font.pixelSize: Style.font.caption
-                    font.bold: rowDelegate.isAlert
+                    font.pixelSize: Style.font.bodySmall
+                    font.bold: true
                   }
+
+                  Text {
+                    width: parent.width
+                    textFormat: Text.PlainText
+                    text: "Drop JPEG, PNG, WebP, SVG, or PDF files anywhere on this panel for lossless in-memory metadata removal.\n• WebP: strips EXIF/XMP chunks and clears VP8X flags\n• SVG: removes <metadata>, comments, editor attrs; blocks <script>/javascript:\n• PDF: scrubs /Info and XMP interior preserving exact xref offsets"
+                    color: root.textSecondary
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption - 1
+                    wrapMode: Text.WordWrap
+                    lineHeight: 1.3
+                  }
+                }
+              }
+
+              Button {
+                width: parent.width
+                text: "Scrub Clipboard Image (PNG / WebP / JPEG)"
+                iconText: "󰅌"
+                bordered: true
+                foreground: root.foreground
+                accent: root.accent
+                fontFamily: root.fontFamily
+                fontSize: Style.font.caption
+                onClicked: root.scrubClipboard()
+              }
+
+              RowLayout {
+                width: parent.width
+                spacing: Style.space(8)
+
+                Button {
+                  Layout.fillWidth: true
+                  text: "Scrub File..."
+                  iconText: ""
+                  bordered: true
+                  foreground: root.foreground
+                  accent: root.accent
+                  fontFamily: root.fontFamily
+                  fontSize: Style.font.caption
+                  onClicked: root.openFilePicker()
+                }
+
+                Button {
+                  Layout.fillWidth: true
+                  text: "Scrub Downloads"
+                  iconText: ""
+                  bordered: true
+                  foreground: root.foreground
+                  accent: root.accent
+                  fontFamily: root.fontFamily
+                  fontSize: Style.font.caption
+                  onClicked: root.scrubDownloads()
                 }
               }
             }
@@ -1247,15 +1769,9 @@ Panel {
             foreground: root.foreground
           }
 
-          PanelSectionHeader {
-            text: "QUICK ACTIONS"
-            foreground: root.foreground
-            fontFamily: root.fontFamily
-          }
-
           RowLayout {
             width: parent.width
-            spacing: Style.space(8)
+            spacing: Style.space(6)
 
             Button {
               Layout.fillWidth: true
@@ -1271,14 +1787,14 @@ Panel {
 
             Button {
               Layout.fillWidth: true
-              text: "Scrub Downloads"
-              iconText: ""
+              text: "Scrub Clipboard"
+              iconText: "󰅌"
               foreground: root.foreground
               accent: root.accent
               fontFamily: root.fontFamily
               fontSize: Style.font.caption
               bordered: true
-              onClicked: root.scrubDownloads()
+              onClicked: root.scrubClipboard()
             }
 
             Button {
@@ -1320,9 +1836,7 @@ Panel {
           border.width: 1
           clip: true
 
-          MouseArea {
-            anchors.fill: parent
-          }
+          MouseArea { anchors.fill: parent }
 
           Flickable {
             anchors.fill: parent
@@ -1354,16 +1868,6 @@ Panel {
                   font.pixelSize: Style.font.title
                   font.bold: true
                   elide: Text.ElideRight
-                }
-
-                Text {
-                  visible: root.pluginVerified
-                  Layout.alignment: Qt.AlignVCenter
-                  textFormat: Text.PlainText
-                  text: "󰄬 verified"
-                  color: root.accent
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
                 }
 
                 Button {

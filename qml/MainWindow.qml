@@ -13,14 +13,51 @@ Item {
     property string threatLevel: "UNKNOWN"
     property string engineError: "Waiting for the first report"
     property string actionError: ""
+    property string actionSuccess: ""
     property var modules: []
     property var anomalousProcesses: []
     property var selectedModule: null
     property bool networkBlackoutActive: false
-    // False when the engine could only infer the blackout from its own marker
     property bool networkBlackoutConfirmed: true
     property bool usbArmorEnabled: false
     property string selfIntegrityHash: ""
+    property int hardeningScore: 0
+    property var hardeningChecks: []
+    property var quarantinableIps: []
+    property bool omablockBridgeActive: false
+    property bool omablockLiveDns: false
+
+    // 4-tab layout: 0 = Overview, 1 = Timeline, 2 = Hardening & FIM, 3 = OpSec Studio
+    property int currentTab: 0
+    property bool timelineVerified: true
+    property bool timelineLoaded: false
+    property var timelineRecords: []
+    property string timelineFilter: "ALL"
+
+    readonly property var filteredTimeline: {
+        var out = [];
+        if (!root.timelineRecords) return out;
+        for (var i = root.timelineRecords.length - 1; i >= 0; i--) {
+            var r = root.timelineRecords[i];
+            if (!r) continue;
+            if (root.timelineFilter === "ALL") {
+                out.push(r);
+            } else if (root.timelineFilter === "OMABLOCK") {
+                if (String(r.module || "") === "omablock-bridge") out.push(r);
+            } else if (String(r.severity || "").toUpperCase() === root.timelineFilter) {
+                out.push(r);
+            }
+        }
+        return out;
+    }
+
+    readonly property var persistenceModule: {
+        if (!root.modules) return null;
+        for (var i = 0; i < root.modules.length; i++) {
+            if (root.modules[i] && root.modules[i].id === "persistence") return root.modules[i];
+        }
+        return null;
+    }
 
     readonly property string enginePath: {
         var raw = Qt.resolvedUrl(".").toString().replace(/^file:\/\//, "");
@@ -29,8 +66,15 @@ Item {
         return parent + "/sentinel-engine";
     }
 
-    // Actions share one Process; queue them so a second click while the first
-    // (e.g. a pkexec prompt) is still running is not silently dropped.
+    readonly property string exportDir: {
+        var docs = Quickshell.env("XDG_DOCUMENTS_DIR") || "";
+        if (docs.indexOf("/") === 0) return docs;
+        var st = Quickshell.env("XDG_STATE_HOME") || "";
+        if (st.indexOf("/") === 0) return st + "/omarchy/security-sentinel";
+        var home = Quickshell.env("HOME") || "";
+        return home.indexOf("/") === 0 ? home + "/.local/state/omarchy/security-sentinel" : "";
+    }
+
     property var actionQueue: []
 
     function runAction(cmd) {
@@ -47,7 +91,6 @@ Item {
 
     property bool rescanPending: false
 
-    // One colour per verdict; everything that is fine stays muted
     function statusColor(status) {
         if (status === "ALERT" || status === "CRITICAL" || status === "UNKNOWN") return Theme.accentDanger;
         if (status === "WARNING" || status === "ELEVATED") return Theme.accentWarning;
@@ -61,12 +104,30 @@ Item {
         return Theme.textMain;
     }
 
+    function switchTab(idx) {
+        root.currentTab = idx;
+        if (idx === 1) root.loadTimeline();
+    }
+
     function refresh() {
         if (sentinelProc.running) {
             root.rescanPending = true;
             return;
         }
         sentinelProc.running = true;
+    }
+
+    function loadTimeline() {
+        if (!timelineProc.running) timelineProc.running = true;
+    }
+
+    function exportReport(ext) {
+        if (root.exportDir === "") {
+            root.actionError = "Export directory unavailable (XDG_DOCUMENTS_DIR / HOME unset)";
+            return;
+        }
+        var stamp = Math.floor(Date.now() / 1000);
+        root.runAction([root.enginePath, "--export-report", root.exportDir + "/sentinel-report-" + stamp + "." + ext]);
     }
 
     function selectAdjacentModule(delta) {
@@ -85,14 +146,12 @@ Item {
         modListView.positionViewAtIndex(next, ListView.Contain);
     }
 
-    // Live updates (USB hot-plug, 20 s cycle) come from the engine daemon's cache
     readonly property string runtimeDir: {
         var rd = Quickshell.env("XDG_RUNTIME_DIR") || "";
         return rd.indexOf("/") === 0 ? rd : "";
     }
     readonly property string reportCachePath: runtimeDir !== "" ? runtimeDir + "/omarchy-security-sentinel/report.json" : ""
 
-    // Refused whole when oversized instead of cut mid-JSON (which never parsed)
     function parseReport(raw) {
         var text = String(raw || "");
         if (text.length > 1048576) {
@@ -123,6 +182,11 @@ Item {
         root.networkBlackoutConfirmed = data.network_blackout_confirmed !== false;
         root.usbArmorEnabled = !!data.usb_armor_enabled;
         root.selfIntegrityHash = data.self_integrity_hash || "";
+        root.hardeningScore = Number(data.hardening_score) || 0;
+        root.hardeningChecks = data.hardening_checks || [];
+        root.quarantinableIps = data.quarantinable_ips || [];
+        root.omablockBridgeActive = !!data.omablock_bridge_active;
+        root.omablockLiveDns = !!data.omablock_live_dns;
 
         if (!root.selectedModule && root.modules.length > 0) {
             root.selectedModule = root.modules[0];
@@ -141,7 +205,6 @@ Item {
         }
     }
 
-    // Destructive actions (blackout, freeze, kill) need a second click within a few seconds
     property string armedAction: ""
 
     function confirmOrArm(key, action) {
@@ -169,7 +232,6 @@ Item {
         root.runAction([root.enginePath, "--toggle-usb-armor"]);
     }
 
-    // pid:start_time: the engine refuses a PID reused since the report was taken
     function processTarget(pid, startTime) {
         return String(pid) + (Number(startTime) > 0 ? ":" + String(startTime) : "");
     }
@@ -198,20 +260,100 @@ Item {
         root.runAction([root.enginePath, "--reset-canaries"]);
     }
 
+    function approvePersistence() {
+        root.runAction([root.enginePath, "--approve-persistence"]);
+    }
+
+    function applyHardening() {
+        root.runAction([root.enginePath, "--apply-hardening"]);
+    }
+
+    function rollbackHardening() {
+        root.runAction([root.enginePath, "--rollback-hardening"]);
+    }
+
+    function quarantineIp(ip) {
+        root.runAction([root.enginePath, "--quarantine-ip", String(ip)]);
+    }
+
     function scrubDownloads() {
         root.runAction([root.enginePath, "--scrub-downloads"]);
+    }
+
+    function scrubClipboard() {
+        root.runAction([root.enginePath, "--scrub-clipboard"]);
+    }
+
+    function openFilePicker() {
+        if (!pickFileProc.running) pickFileProc.running = true;
+    }
+
+    function cleanFiles(fileList) {
+        if (!fileList || fileList.length === 0) return;
+        var cmd = [root.enginePath, "--clean-files"];
+        for (var i = 0; i < fileList.length; i++) {
+            var f = String(fileList[i] || "");
+            if (f.length > 0) cmd.push(f);
+        }
+        if (cmd.length > 2) root.runAction(cmd);
     }
 
     Keys.onPressed: function(event) {
         if (event.key === Qt.Key_R) {
             root.refresh();
             event.accepted = true;
-        } else if (event.key === Qt.Key_Down || event.key === Qt.Key_J) {
+        } else if (event.key === Qt.Key_1) {
+            root.switchTab(0);
+            event.accepted = true;
+        } else if (event.key === Qt.Key_2) {
+            root.switchTab(1);
+            event.accepted = true;
+        } else if (event.key === Qt.Key_3) {
+            root.switchTab(2);
+            event.accepted = true;
+        } else if (event.key === Qt.Key_4) {
+            root.switchTab(3);
+            event.accepted = true;
+        } else if (root.currentTab === 0 && (event.key === Qt.Key_Down || event.key === Qt.Key_J)) {
             root.selectAdjacentModule(1);
             event.accepted = true;
-        } else if (event.key === Qt.Key_Up || event.key === Qt.Key_K) {
+        } else if (root.currentTab === 0 && (event.key === Qt.Key_Up || event.key === Qt.Key_K)) {
             root.selectAdjacentModule(-1);
             event.accepted = true;
+        }
+    }
+
+    Process {
+        id: pickFileProc
+        command: ["zenity", "--file-selection", "--multiple", "--separator=\n", "--file-filter=Supported | *.jpg *.jpeg *.png *.webp *.svg *.pdf *.JPG *.JPEG *.PNG *.WEBP *.SVG *.PDF", "--title=OpSec Studio: Select Files to Scrub Metadata"]
+        onExited: function(code) {
+            if (code !== 0 && code !== 1) root.actionError = "File picker failed (is zenity installed?)";
+        }
+        stdout: StdioCollector {
+            waitForEnd: true
+            onStreamFinished: {
+                var raw = String(text || "").trim();
+                if (raw.length > 0) root.cleanFiles(raw.split("\n"));
+            }
+        }
+    }
+
+    Process {
+        id: timelineProc
+        command: [root.enginePath, "--timeline"]
+        stdout: StdioCollector {
+            waitForEnd: true
+            onStreamFinished: {
+                try {
+                    var d = JSON.parse(String(text || "{}"));
+                    root.timelineVerified = d.verified === true;
+                    root.timelineRecords = d.records || [];
+                    root.timelineLoaded = true;
+                } catch (e) {
+                    root.timelineVerified = false;
+                    root.timelineLoaded = true;
+                }
+            }
         }
     }
 
@@ -236,7 +378,6 @@ Item {
 
     Process {
         id: actionProc
-        // Failed actions exit 1 with an InterventionResult on stdout or a message on stderr
         property string output: ""
         property string errorOutput: ""
         stdout: StdioCollector {
@@ -251,25 +392,27 @@ Item {
             actionProc.output = "";
             actionProc.errorOutput = "";
             root.actionError = "";
+            root.actionSuccess = "";
         }
         onExited: function(code) {
+            var parsedMsg = "";
+            try {
+                var r = JSON.parse(actionProc.output.slice(0, 16384));
+                if (r && r.message) parsedMsg = String(r.message);
+            } catch (e) {}
             if (code !== 0) {
-                var msg = "Action failed";
-                try {
-                    var r = JSON.parse(actionProc.output.slice(0, 16384));
-                    if (r && r.message) msg = String(r.message);
-                } catch (e) {
-                    var errText = actionProc.errorOutput.trim().slice(0, 512);
-                    if (errText !== "") msg = errText;
-                }
-                root.actionError = msg;
+                var msg = parsedMsg !== "" ? parsedMsg : actionProc.errorOutput.trim().slice(0, 512);
+                root.actionError = msg !== "" ? msg : "Action failed";
+            } else {
+                var okMsg = parsedMsg !== "" ? parsedMsg : actionProc.output.trim().slice(0, 200);
+                if (okMsg !== "") root.actionSuccess = okMsg;
             }
             root.refresh();
+            if (root.currentTab === 1) root.loadTimeline();
             root.startNextAction();
         }
     }
 
-    // Shares the panel's daemon when one already runs (flock single instance)
     Process {
         id: daemonProc
         command: [root.enginePath, "--daemon"]
@@ -281,10 +424,6 @@ Item {
         path: root.reportCachePath
         watchChanges: true
         printErrors: false
-        // A stale, missing or unreadable cache means the daemon is not keeping up:
-        // fall back to a direct scan so the dashboard never shows old data as live
-        // An invalid cache does not rescan: our own --json run rewrites it, which
-        // would fire this again and loop on back-to-back full scans
         onLoaded: {
             var raw = String(text() || "");
             if (raw === "") {
@@ -297,7 +436,6 @@ Item {
             if (age >= 0 && age <= 60) {
                 root.applyReport(d);
             } else {
-                // Nobody keeps the cache fresh: start our daemon and scan once
                 if (!daemonProc.running && root.reportCachePath !== "") daemonProc.running = true;
                 root.refresh();
             }
@@ -320,12 +458,35 @@ Item {
         if (sentinelProc.running) sentinelProc.running = false;
         if (actionProc.running) actionProc.running = false;
         if (daemonProc.running) daemonProc.running = false;
+        if (timelineProc.running) timelineProc.running = false;
+        if (pickFileProc.running) pickFileProc.running = false;
+    }
+
+    DropArea {
+        anchors.fill: parent
+        onEntered: function(drag) {
+            if (drag.hasUrls) drag.acceptProposedAction();
+        }
+        onDropped: function(drop) {
+            if (!drop.hasUrls) return;
+            var files = [];
+            for (var i = 0; i < drop.urls.length; i++) {
+                var urlStr = drop.urls[i].toString();
+                if (urlStr.indexOf("file://") !== 0) continue;
+                var rawPath = urlStr.replace(/^file:\/\//, "").split("?")[0].split("#")[0];
+                try {
+                    var decoded = decodeURIComponent(rawPath);
+                    if (decoded.indexOf("/") === 0 && decoded.indexOf("\0") === -1) files.push(decoded);
+                } catch (e) {}
+            }
+            if (files.length > 0) root.cleanFiles(files);
+        }
     }
 
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: 16
-        spacing: 14
+        spacing: 12
 
         // Header Bar
         Rectangle {
@@ -345,7 +506,7 @@ Item {
                 anchors.rightMargin: 16
                 anchors.topMargin: 10
                 anchors.bottomMargin: 10
-                spacing: 12
+                spacing: 10
 
                 Text {
                     textFormat: Text.PlainText
@@ -363,7 +524,7 @@ Item {
                     Text {
                         Layout.fillWidth: true
                         textFormat: Text.PlainText
-                        text: "Security Sentinel"
+                        text: "Security Sentinel v2.0"
                         font.family: Theme.fontFamily
                         font.pixelSize: 15
                         font.bold: true
@@ -373,11 +534,11 @@ Item {
                     Text {
                         Layout.fillWidth: true
                         textFormat: Text.PlainText
-                        visible: root.engineError !== "" || root.actionError !== ""
-                        text: root.actionError !== "" ? root.actionError : root.engineError
+                        visible: root.engineError !== "" || root.actionError !== "" || root.actionSuccess !== ""
+                        text: root.actionError !== "" ? root.actionError : (root.engineError !== "" ? root.engineError : root.actionSuccess)
                         font.family: Theme.fontFamily
                         font.pixelSize: 11
-                        color: Theme.accentDanger
+                        color: (root.engineError !== "" || root.actionError !== "") ? Theme.accentDanger : Theme.accentSuccess
                         elide: Text.ElideRight
                     }
                     Text {
@@ -391,10 +552,61 @@ Item {
                     }
                 }
 
+                // Hardening Score Pill
+                Rectangle {
+                    height: 30
+                    implicitWidth: hardPillText.implicitWidth + 16
+                    radius: Theme.radiusSm
+                    color: Theme.bgCard
+                    border.color: root.hardeningScore >= 80 ? Theme.accentSuccess : Theme.accentWarning
+                    border.width: 1
+                    Text {
+                        id: hardPillText
+                        anchors.centerIn: parent
+                        textFormat: Text.PlainText
+                        text: "Hardening " + root.hardeningScore + "/100"
+                        font.family: Theme.monoFont
+                        font.pixelSize: 11
+                        color: root.hardeningScore >= 80 ? Theme.accentSuccess : Theme.accentWarning
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.switchTab(2)
+                    }
+                }
+
+                // OmaBlock Bridge Pill
+                Rectangle {
+                    height: 30
+                    implicitWidth: obPillText.implicitWidth + 16
+                    radius: Theme.radiusSm
+                    color: Theme.bgCard
+                    border.color: root.omablockBridgeActive ? Theme.accent : Theme.border
+                    border.width: 1
+                    Text {
+                        id: obPillText
+                        anchors.centerIn: parent
+                        textFormat: Text.PlainText
+                        text: root.omablockBridgeActive ? (root.omablockLiveDns ? "OmaBlock: Live DNS" : "OmaBlock: Active") : "OmaBlock: Offline"
+                        font.family: Theme.monoFont
+                        font.pixelSize: 11
+                        color: root.omablockBridgeActive ? Theme.accent : Theme.textMuted
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            root.timelineFilter = "OMABLOCK";
+                            root.switchTab(1);
+                        }
+                    }
+                }
+
                 // Panic Blackout Button
                 Rectangle {
                     height: 32
-                    implicitWidth: blackoutRow.implicitWidth + 20
+                    implicitWidth: blackoutRow.implicitWidth + 18
                     radius: Theme.radiusSm
                     color: blackoutArea.containsMouse ? Theme.bgCardHover : "transparent"
                     border.color: (root.networkBlackoutActive || root.armedAction === "blackout") ? Theme.accentDanger : Theme.border
@@ -404,20 +616,12 @@ Item {
                         id: blackoutRow
                         anchors.centerIn: parent
                         spacing: 6
-
-                        Text {
-                            textFormat: Text.PlainText
-                            text: root.networkBlackoutActive ? Theme.iconShieldAlert : Theme.iconShield
-                            font.family: Theme.iconFont
-                            font.pixelSize: 12
-                            color: root.networkBlackoutActive ? Theme.accentDanger : Theme.textMuted
-                        }
-
+                        Text { textFormat: Text.PlainText; text: root.networkBlackoutActive ? Theme.iconShieldAlert : Theme.iconShield; font.family: Theme.iconFont; font.pixelSize: 12; color: root.networkBlackoutActive ? Theme.accentDanger : Theme.textMuted }
                         Text {
                             textFormat: Text.PlainText
                             text: root.networkBlackoutActive
-                                  ? (root.networkBlackoutConfirmed ? "Resume network" : "Resume network (unconfirmed)")
-                                  : (root.armedAction === "blackout" ? "Click again to cut all network" : "Panic blackout")
+                                  ? (root.networkBlackoutConfirmed ? "Resume network" : "Resume (unconfirmed)")
+                                  : (root.armedAction === "blackout" ? "Click again to cut" : "Panic blackout")
                             font.family: Theme.fontFamily
                             font.pixelSize: 11
                             color: (root.networkBlackoutActive || root.armedAction === "blackout") ? Theme.accentDanger : Theme.textMain
@@ -430,7 +634,6 @@ Item {
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
-                            // Resuming is always safe; cutting the network asks first
                             if (root.networkBlackoutActive) root.toggleBlackout();
                             else root.confirmOrArm("blackout", root.toggleBlackout);
                         }
@@ -446,24 +649,14 @@ Item {
                     color: root.statusColor(root.threatLevel)
                 }
 
-                // Refresh Button
                 Rectangle {
-                    width: 36
-                    height: 36
+                    width: 34
+                    height: 34
                     radius: Theme.radiusSm
                     color: refreshArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
                     border.color: Theme.border
                     border.width: 1
-
-                    Text {
-                        textFormat: Text.PlainText
-                        anchors.centerIn: parent
-                        text: Theme.iconRefresh
-                        font.family: Theme.iconFont
-                        font.pixelSize: 14
-                        color: Theme.textMain
-                    }
-
+                    Text { textFormat: Text.PlainText; anchors.centerIn: parent; text: Theme.iconRefresh; font.family: Theme.iconFont; font.pixelSize: 14; color: Theme.textMain }
                     MouseArea {
                         id: refreshArea
                         anchors.fill: parent
@@ -475,13 +668,49 @@ Item {
             }
         }
 
-        // Main Layout: Subsystems List (Left) + Detail & Process Monitor (Right)
+        // 4-Tab Bar
         RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+
+            Repeater {
+                model: ["Overview (11)", "Timeline", "Hardening & FIM", "OpSec Studio"]
+                delegate: Rectangle {
+                    Layout.fillWidth: true
+                    height: 34
+                    radius: Theme.radiusSm
+                    color: root.currentTab === index ? Theme.bgCard : (tabMouse.containsMouse ? Theme.bgCardHover : Theme.bgSurface)
+                    border.color: root.currentTab === index ? Theme.accent : Theme.border
+                    border.width: 1
+
+                    Text {
+                        anchors.centerIn: parent
+                        textFormat: Text.PlainText
+                        text: String(modelData)
+                        font.family: Theme.fontFamily
+                        font.pixelSize: 12
+                        font.bold: root.currentTab === index
+                        color: root.currentTab === index ? Theme.textMain : Theme.textMuted
+                    }
+
+                    MouseArea {
+                        id: tabMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.switchTab(index)
+                    }
+                }
+            }
+        }
+
+        // ===== TAB 0: OVERVIEW =====
+        RowLayout {
+            visible: root.currentTab === 0
             Layout.fillWidth: true
             Layout.fillHeight: true
             spacing: 14
 
-            // Left Column: 9 Subsystem Modules
             Rectangle {
                 Layout.preferredWidth: 380
                 Layout.minimumWidth: 260
@@ -551,7 +780,6 @@ Item {
 
                                 Text {
                                     textFormat: Text.PlainText
-                                    // ALERT used to render as a green check
                                     text: (modelData.status === "ALERT" || modelData.status === "WARNING") ? Theme.iconShieldAlert : Theme.iconShieldCheck
                                     font.family: Theme.iconFont
                                     font.pixelSize: 14
@@ -598,7 +826,6 @@ Item {
                 }
             }
 
-            // Right Column: Module Details & Process Telemetry
             Rectangle {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
@@ -624,7 +851,6 @@ Item {
                     spacing: 12
                     visible: root.selectedModule !== null
 
-                    // Header for Selected Module
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: 8
@@ -654,183 +880,72 @@ Item {
                             }
                         }
 
-                        // Specific Subsystem Controls (DoT, Ghost MAC)
                         Rectangle {
-                            height: 30
-                            implicitWidth: dotBtnRow.implicitWidth + 16
-                            radius: Theme.radiusSm
+                            height: 30; implicitWidth: dotBtnLbl.implicitWidth + 20; radius: Theme.radiusSm
                             visible: root.selectedModule && root.selectedModule.id === "dns"
                             color: dotBtnArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
-                            border.color: Theme.border
-                            border.width: 1
-
-                            RowLayout {
-                                id: dotBtnRow
-                                anchors.centerIn: parent
-                                spacing: 6
-                                Text { textFormat: Text.PlainText; text: Theme.iconLock; font.family: Theme.iconFont; font.pixelSize: 11; color: Theme.textMuted }
-                                Text { textFormat: Text.PlainText; text: "Toggle DNS-over-TLS"; font.family: Theme.fontFamily; font.pixelSize: 11; color: Theme.textMain }
-                            }
-
-                            MouseArea {
-                                id: dotBtnArea
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: root.toggleDot()
-                            }
+                            border.color: Theme.border; border.width: 1
+                            Text { id: dotBtnLbl; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Toggle DoT"; font.family: Theme.fontFamily; font.pixelSize: 11; color: Theme.textMain }
+                            MouseArea { id: dotBtnArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.toggleDot() }
                         }
 
                         Rectangle {
-                            height: 30
-                            implicitWidth: macBtnRow.implicitWidth + 16
-                            radius: Theme.radiusSm
+                            height: 30; implicitWidth: macBtnLbl.implicitWidth + 20; radius: Theme.radiusSm
                             visible: root.selectedModule && root.selectedModule.id === "ghost_mac"
                             color: macBtnArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
-                            border.color: Theme.border
-                            border.width: 1
-
-                            RowLayout {
-                                id: macBtnRow
-                                anchors.centerIn: parent
-                                spacing: 6
-                                Text { textFormat: Text.PlainText; text: Theme.iconNetwork; font.family: Theme.iconFont; font.pixelSize: 11; color: Theme.textMuted }
-                                Text { textFormat: Text.PlainText; text: "Toggle MAC randomization"; font.family: Theme.fontFamily; font.pixelSize: 11; color: Theme.textMain }
-                            }
-
-                            MouseArea {
-                                id: macBtnArea
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: root.toggleGhostMac()
-                            }
+                            border.color: Theme.border; border.width: 1
+                            Text { id: macBtnLbl; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Toggle MAC"; font.family: Theme.fontFamily; font.pixelSize: 11; color: Theme.textMain }
+                            MouseArea { id: macBtnArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.toggleGhostMac() }
                         }
 
                         Rectangle {
-                            height: 30
-                            implicitWidth: usbArmorBtnRow.implicitWidth + 16
-                            radius: Theme.radiusSm
+                            height: 30; implicitWidth: usbArmorLbl.implicitWidth + 20; radius: Theme.radiusSm
                             visible: root.selectedModule && root.selectedModule.id === "badusb"
-                            color: usbArmorBtnArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
-                            border.color: root.usbArmorEnabled ? Theme.accent : Theme.border
-                            border.width: 1
-
-                            RowLayout {
-                                id: usbArmorBtnRow
-                                anchors.centerIn: parent
-                                spacing: 6
-                                Text {
-                                    textFormat: Text.PlainText
-                                    text: Theme.iconShield
-                                    font.family: Theme.iconFont
-                                    font.pixelSize: 11
-                                    color: root.usbArmorEnabled ? Theme.accent : Theme.textMuted
-                                }
-                                Text {
-                                    textFormat: Text.PlainText
-                                    text: root.usbArmorEnabled ? "USB Armor on" : "USB Armor off"
-                                    font.family: Theme.fontFamily
-                                    font.pixelSize: 11
-                                    color: Theme.textMain
-                                }
-                            }
-
-                            MouseArea {
-                                id: usbArmorBtnArea
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: root.toggleUsbArmor()
-                            }
+                            color: usbArmorArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
+                            border.color: root.usbArmorEnabled ? Theme.accent : Theme.border; border.width: 1
+                            Text { id: usbArmorLbl; anchors.centerIn: parent; textFormat: Text.PlainText; text: root.usbArmorEnabled ? "USB Armor on" : "USB Armor off"; font.family: Theme.fontFamily; font.pixelSize: 11; color: Theme.textMain }
+                            MouseArea { id: usbArmorArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.toggleUsbArmor() }
                         }
 
                         Rectangle {
-                            height: 30
-                            implicitWidth: usbBtnRow.implicitWidth + 16
-                            radius: Theme.radiusSm
+                            height: 30; implicitWidth: usbTrustLbl.implicitWidth + 20; radius: Theme.radiusSm
                             visible: root.selectedModule && root.selectedModule.id === "badusb"
-                            color: usbBtnArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
-                            border.color: Theme.border
-                            border.width: 1
-
-                            RowLayout {
-                                id: usbBtnRow
-                                anchors.centerIn: parent
-                                spacing: 6
-                                Text { textFormat: Text.PlainText; text: Theme.iconUsb; font.family: Theme.iconFont; font.pixelSize: 11; color: Theme.textMuted }
-                                Text { textFormat: Text.PlainText; text: "Trust connected"; font.family: Theme.fontFamily; font.pixelSize: 11; color: Theme.textMain }
-                            }
-
-                            MouseArea {
-                                id: usbBtnArea
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: root.trustAllUsb()
-                            }
+                            color: usbTrustArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
+                            border.color: Theme.border; border.width: 1
+                            Text { id: usbTrustLbl; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Trust connected"; font.family: Theme.fontFamily; font.pixelSize: 11; color: Theme.textMain }
+                            MouseArea { id: usbTrustArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.trustAllUsb() }
                         }
 
                         Rectangle {
-                            height: 30
-                            implicitWidth: tripBtnRow.implicitWidth + 16
-                            radius: Theme.radiusSm
+                            height: 30; implicitWidth: tripLbl.implicitWidth + 20; radius: Theme.radiusSm
                             visible: root.selectedModule && root.selectedModule.id === "tripwire"
-                            color: tripBtnArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
-                            border.color: Theme.border
-                            border.width: 1
-
-                            RowLayout {
-                                id: tripBtnRow
-                                anchors.centerIn: parent
-                                spacing: 6
-                                Text { textFormat: Text.PlainText; text: Theme.iconShield; font.family: Theme.iconFont; font.pixelSize: 11; color: Theme.textMuted }
-                                Text { textFormat: Text.PlainText; text: "Reset canaries"; font.family: Theme.fontFamily; font.pixelSize: 11; color: Theme.textMain }
-                            }
-
-                            MouseArea {
-                                id: tripBtnArea
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: root.resetCanaries()
-                            }
+                            color: tripArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
+                            border.color: Theme.border; border.width: 1
+                            Text { id: tripLbl; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Reset canaries"; font.family: Theme.fontFamily; font.pixelSize: 11; color: Theme.textMain }
+                            MouseArea { id: tripArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.resetCanaries() }
                         }
 
                         Rectangle {
-                            height: 30
-                            implicitWidth: opsecBtnRow.implicitWidth + 16
-                            radius: Theme.radiusSm
+                            height: 30; implicitWidth: fimLbl.implicitWidth + 20; radius: Theme.radiusSm
+                            visible: root.selectedModule && root.selectedModule.id === "persistence"
+                            color: fimArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
+                            border.color: Theme.border; border.width: 1
+                            Text { id: fimLbl; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Approve Baseline"; font.family: Theme.fontFamily; font.pixelSize: 11; color: Theme.textMain }
+                            MouseArea { id: fimArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.approvePersistence() }
+                        }
+
+                        Rectangle {
+                            height: 30; implicitWidth: opLbl.implicitWidth + 20; radius: Theme.radiusSm
                             visible: root.selectedModule && root.selectedModule.id === "opsec"
-                            color: opsecBtnArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
-                            border.color: Theme.border
-                            border.width: 1
-
-                            RowLayout {
-                                id: opsecBtnRow
-                                anchors.centerIn: parent
-                                spacing: 6
-                                Text { textFormat: Text.PlainText; text: Theme.iconTrash; font.family: Theme.iconFont; font.pixelSize: 11; color: Theme.textMuted }
-                                Text { textFormat: Text.PlainText; text: "Scrub Downloads"; font.family: Theme.fontFamily; font.pixelSize: 11; color: Theme.textMain }
-                            }
-
-                            MouseArea {
-                                id: opsecBtnArea
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: root.scrubDownloads()
-                            }
+                            color: opArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
+                            border.color: Theme.border; border.width: 1
+                            Text { id: opLbl; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Open Studio"; font.family: Theme.fontFamily; font.pixelSize: 11; color: Theme.textMain }
+                            MouseArea { id: opArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.switchTab(3) }
                         }
                     }
 
-                    Rectangle {
-                        Layout.fillWidth: true
-                        height: 1
-                        color: Theme.border
-                    }
+                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.border }
 
-                    // Process Threat Alerts (Shown if AI Behavior module selected)
                     ColumnLayout {
                         Layout.fillWidth: true
                         spacing: 6
@@ -850,7 +965,7 @@ Item {
                             model: root.anomalousProcesses
                             delegate: Rectangle {
                                 Layout.fillWidth: true
-                                height: 50
+                                implicitHeight: procRow.implicitHeight + 16
                                 radius: Theme.radiusSm
                                 color: Theme.bgCard
                                 border.color: Theme.border
@@ -858,105 +973,66 @@ Item {
                                 clip: true
 
                                 RowLayout {
+                                    id: procRow
                                     anchors.fill: parent
-                                    anchors.margins: 10
+                                    anchors.margins: 8
                                     spacing: 10
 
-                                    Text {
-                                        Layout.maximumWidth: 240
-                                        textFormat: Text.PlainText
-                                        text: "PID " + modelData.pid + " • " + (modelData.name || "")
-                                        font.family: Theme.monoFont
-                                        font.pixelSize: 11
-                                        font.bold: true
-                                        color: Theme.textMain
-                                        elide: Text.ElideRight
-                                    }
-
-                                    Text {
+                                    ColumnLayout {
                                         Layout.fillWidth: true
                                         Layout.minimumWidth: 0
-                                        textFormat: Text.PlainText
-                                        text: modelData.reasons ? modelData.reasons.join(", ") : ""
-                                        font.family: Theme.fontFamily
-                                        font.pixelSize: 11
-                                        color: Theme.textMuted
-                                        elide: Text.ElideRight
-                                    }
-
-                                    // Freeze Action
-                                    Rectangle {
-                                        height: 26
-                                        implicitWidth: freezeText.implicitWidth + 24
-                                        radius: Theme.radiusSm
-                                        color: freezeArea.containsMouse ? Theme.bgCardHover : Theme.bgDark
-                                        border.color: root.armedAction === "freeze:" + modelData.pid ? Theme.accentWarning : Theme.border
-                                        border.width: 1
-
-                                        RowLayout {
-                                            anchors.centerIn: parent
-                                            spacing: 4
-                                            Text { textFormat: Text.PlainText; text: Theme.iconSnowflake; font.family: Theme.iconFont; font.pixelSize: 10; color: Theme.accent }
-                                            Text { textFormat: Text.PlainText; id: freezeText; text: root.armedAction === "freeze:" + modelData.pid ? "Confirm freeze?" : "Freeze"; font.family: Theme.fontFamily; font.pixelSize: 10; color: Theme.textMain }
+                                        spacing: 2
+                                        Text {
+                                            Layout.fillWidth: true
+                                            textFormat: Text.PlainText
+                                            text: "PID " + modelData.pid + " • " + (modelData.name || "") + " (score " + modelData.score + ")"
+                                            font.family: Theme.monoFont
+                                            font.pixelSize: 11
+                                            font.bold: true
+                                            color: Theme.textMain
+                                            elide: Text.ElideRight
                                         }
-
-                                        MouseArea {
-                                            id: freezeArea
-                                            anchors.fill: parent
-                                            hoverEnabled: true
-                                            cursorShape: Qt.PointingHandCursor
-                                            onClicked: {
-                                                var pid = modelData.pid;
-                                                var start = modelData.start_time;
-                                                root.confirmOrArm("freeze:" + pid, function() { root.freezePid(pid, start); });
-                                            }
+                                        Text {
+                                            Layout.fillWidth: true
+                                            textFormat: Text.PlainText
+                                            text: modelData.reasons ? modelData.reasons.join(", ") : ""
+                                            font.family: Theme.fontFamily
+                                            font.pixelSize: 11
+                                            color: Theme.textMuted
+                                            wrapMode: Text.WordWrap
+                                        }
+                                        Text {
+                                            visible: modelData.lineage && modelData.lineage.length > 0
+                                            Layout.fillWidth: true
+                                            textFormat: Text.PlainText
+                                            text: "lineage: " + (modelData.lineage ? modelData.lineage.join(" <- ") : "")
+                                            font.family: Theme.monoFont
+                                            font.pixelSize: 10
+                                            color: Theme.textDim
+                                            elide: Text.ElideRight
                                         }
                                     }
 
-                                    // Terminate Action
                                     Rectangle {
-                                        height: 26
-                                        implicitWidth: termText.implicitWidth + 24
-                                        radius: Theme.radiusSm
-                                        color: termArea.containsMouse ? Theme.bgCardHover : Theme.bgDark
-                                        border.color: root.armedAction === "kill:" + modelData.pid ? Theme.accentDanger : Theme.border
-                                        border.width: 1
+                                        height: 26; implicitWidth: frzLbl.implicitWidth + 18; radius: Theme.radiusSm
+                                        color: frzArea.containsMouse ? Theme.bgCardHover : Theme.bgDark
+                                        border.color: root.armedAction === "freeze:" + modelData.pid ? Theme.accentWarning : Theme.border; border.width: 1
+                                        Text { id: frzLbl; anchors.centerIn: parent; textFormat: Text.PlainText; text: root.armedAction === "freeze:" + modelData.pid ? "Confirm?" : "Freeze"; font.family: Theme.fontFamily; font.pixelSize: 10; color: Theme.textMain }
+                                        MouseArea { id: frzArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: { var pid = modelData.pid; var s = modelData.start_time; root.confirmOrArm("freeze:" + pid, function() { root.freezePid(pid, s); }); } }
+                                    }
 
-                                        RowLayout {
-                                            anchors.centerIn: parent
-                                            spacing: 4
-                                            Text { textFormat: Text.PlainText; text: Theme.iconTrash; font.family: Theme.iconFont; font.pixelSize: 10; color: Theme.accentDanger }
-                                            Text { textFormat: Text.PlainText; id: termText; text: root.armedAction === "kill:" + modelData.pid ? "Confirm kill?" : "Kill"; font.family: Theme.fontFamily; font.pixelSize: 10; color: Theme.accentDanger }
-                                        }
-
-                                        MouseArea {
-                                            id: termArea
-                                            anchors.fill: parent
-                                            hoverEnabled: true
-                                            cursorShape: Qt.PointingHandCursor
-                                            onClicked: {
-                                                var pid = modelData.pid;
-                                                var start = modelData.start_time;
-                                                root.confirmOrArm("kill:" + pid, function() { root.terminatePid(pid, start); });
-                                            }
-                                        }
+                                    Rectangle {
+                                        height: 26; implicitWidth: kLbl.implicitWidth + 18; radius: Theme.radiusSm
+                                        color: kArea.containsMouse ? Theme.bgCardHover : Theme.bgDark
+                                        border.color: root.armedAction === "kill:" + modelData.pid ? Theme.accentDanger : Theme.border; border.width: 1
+                                        Text { id: kLbl; anchors.centerIn: parent; textFormat: Text.PlainText; text: root.armedAction === "kill:" + modelData.pid ? "Confirm?" : "Kill"; font.family: Theme.fontFamily; font.pixelSize: 10; color: Theme.accentDanger }
+                                        MouseArea { id: kArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: { var pid = modelData.pid; var s = modelData.start_time; root.confirmOrArm("kill:" + pid, function() { root.terminatePid(pid, s); }); } }
                                     }
                                 }
                             }
                         }
                     }
 
-                    Text {
-                        visible: itemsListView.count === 0
-                        Layout.fillWidth: true
-                        textFormat: Text.PlainText
-                        text: "No items reported for this module."
-                        font.family: Theme.monoFont
-                        font.pixelSize: 11
-                        color: Theme.textMuted
-                    }
-
-                    // Module Telemetry Items List
                     ListView {
                         id: itemsListView
                         Layout.fillWidth: true
@@ -965,8 +1041,6 @@ Item {
                         spacing: 6
                         boundsBehavior: Flickable.StopAtBounds
                         model: (root.selectedModule && root.selectedModule.items) ? root.selectedModule.items : []
-
-                        // Plain rows: alerts/warnings are coloured, the rest reads as normal text
                         delegate: Text {
                             width: itemsListView.width
                             textFormat: Text.PlainText
@@ -978,6 +1052,356 @@ Item {
                         }
                     }
                 }
+            }
+        }
+
+        // ===== TAB 1: TIMELINE =====
+        Rectangle {
+            visible: root.currentTab === 1
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            radius: Theme.radiusMd
+            color: Theme.bgSurface
+            border.color: Theme.border
+            border.width: 1
+            clip: true
+
+            ColumnLayout {
+                anchors.fill: parent
+                anchors.margins: 16
+                spacing: 12
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+
+                    Rectangle {
+                        height: 28
+                        implicitWidth: vBadge.implicitWidth + 18
+                        radius: Theme.radiusSm
+                        color: Theme.bgCard
+                        border.color: root.timelineVerified ? Theme.accentSuccess : Theme.accentDanger
+                        border.width: 1
+                        Text {
+                            id: vBadge
+                            anchors.centerIn: parent
+                            textFormat: Text.PlainText
+                            text: root.timelineVerified ? "CHAIN VERIFIED" : "CHAIN TAMPERED"
+                            font.family: Theme.monoFont
+                            font.pixelSize: 11
+                            font.bold: true
+                            color: root.timelineVerified ? Theme.accentSuccess : Theme.accentDanger
+                        }
+                    }
+
+                    Repeater {
+                        model: ["ALL", "ALERT", "WARNING", "OMABLOCK"]
+                        delegate: Rectangle {
+                            height: 28
+                            implicitWidth: fLbl.implicitWidth + 18
+                            radius: Theme.radiusSm
+                            color: root.timelineFilter === modelData ? Theme.bgCardHover : Theme.bgCard
+                            border.color: root.timelineFilter === modelData ? Theme.accent : Theme.border
+                            border.width: 1
+                            Text {
+                                id: fLbl
+                                anchors.centerIn: parent
+                                textFormat: Text.PlainText
+                                text: String(modelData)
+                                font.family: Theme.monoFont
+                                font.pixelSize: 11
+                                color: root.timelineFilter === modelData ? Theme.textMain : Theme.textMuted
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.timelineFilter = String(modelData)
+                            }
+                        }
+                    }
+
+                    Item { Layout.fillWidth: true }
+
+                    Rectangle {
+                        height: 28; implicitWidth: mdLbl.implicitWidth + 18; radius: Theme.radiusSm
+                        color: Theme.bgCard; border.color: Theme.border; border.width: 1
+                        Text { id: mdLbl; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Export .md"; font.family: Theme.fontFamily; font.pixelSize: 11; color: Theme.textMain }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.exportReport("md") }
+                    }
+
+                    Rectangle {
+                        height: 28; implicitWidth: jsLbl.implicitWidth + 18; radius: Theme.radiusSm
+                        color: Theme.bgCard; border.color: Theme.border; border.width: 1
+                        Text { id: jsLbl; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Export .json"; font.family: Theme.fontFamily; font.pixelSize: 11; color: Theme.textMain }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.exportReport("json") }
+                    }
+                }
+
+                Text {
+                    visible: root.filteredTimeline.length === 0
+                    textFormat: Text.PlainText
+                    text: root.timelineLoaded ? "No incident records match this filter." : "Loading SHA-256 hash-chained ledger..."
+                    font.family: Theme.monoFont
+                    font.pixelSize: 11
+                    color: Theme.textMuted
+                }
+
+                ListView {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    clip: true
+                    spacing: 8
+                    boundsBehavior: Flickable.StopAtBounds
+                    model: root.filteredTimeline
+                    delegate: Rectangle {
+                        width: ListView.view.width
+                        implicitHeight: tlRowCol.implicitHeight + 16
+                        color: Theme.bgCard
+                        border.color: (String(modelData.severity || "") === "ALERT" || String(modelData.severity || "") === "CRITICAL") ? Theme.accentDanger : Theme.border
+                        border.width: 1
+                        ColumnLayout {
+                            id: tlRowCol
+                            anchors.fill: parent
+                            anchors.margins: 8
+                            spacing: 2
+                            Text {
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                text: "#" + modelData.seq + " · " + String(modelData.timestamp || "") + " · " + String(modelData.severity || "") + " · " + String(modelData.module || "")
+                                font.family: Theme.monoFont
+                                font.pixelSize: 11
+                                font.bold: true
+                                color: (String(modelData.severity || "") === "ALERT" || String(modelData.severity || "") === "CRITICAL") ? Theme.accentDanger : Theme.accentWarning
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                text: String(modelData.title || "")
+                                font.family: Theme.fontFamily
+                                font.pixelSize: 12
+                                color: Theme.textMain
+                                wrapMode: Text.WordWrap
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                text: String(modelData.detail || "")
+                                font.family: Theme.monoFont
+                                font.pixelSize: 10
+                                color: Theme.textMuted
+                                wrapMode: Text.WrapAnywhere
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ===== TAB 2: HARDENING & FIM =====
+        Rectangle {
+            visible: root.currentTab === 2
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            radius: Theme.radiusMd
+            color: Theme.bgSurface
+            border.color: Theme.border
+            border.width: 1
+            clip: true
+
+            ColumnLayout {
+                anchors.fill: parent
+                anchors.margins: 16
+                spacing: 12
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+                    Text {
+                        textFormat: Text.PlainText
+                        text: "HOST HARDENING SCORE: " + root.hardeningScore + "/100"
+                        font.family: Theme.fontFamily
+                        font.pixelSize: 14
+                        font.bold: true
+                        color: root.hardeningScore >= 80 ? Theme.accentSuccess : Theme.accentWarning
+                    }
+                    Item { Layout.fillWidth: true }
+                    Rectangle {
+                        height: 30; implicitWidth: apLbl.implicitWidth + 20; radius: Theme.radiusSm
+                        color: Theme.bgCard; border.color: Theme.accent; border.width: 1
+                        Text { id: apLbl; anchors.centerIn: parent; textFormat: Text.PlainText; text: root.armedAction === "apply_hardening" ? "Confirm Apply (Polkit)" : "Apply Hardening"; font.family: Theme.fontFamily; font.pixelSize: 11; color: Theme.textMain }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.confirmOrArm("apply_hardening", root.applyHardening) }
+                    }
+                    Rectangle {
+                        height: 30; implicitWidth: rbLbl.implicitWidth + 20; radius: Theme.radiusSm
+                        color: Theme.bgCard; border.color: root.armedAction === "rollback_hardening" ? Theme.accentDanger : Theme.border; border.width: 1
+                        Text { id: rbLbl; anchors.centerIn: parent; textFormat: Text.PlainText; text: root.armedAction === "rollback_hardening" ? "Confirm Rollback" : "Rollback"; font.family: Theme.fontFamily; font.pixelSize: 11; color: Theme.textMain }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.confirmOrArm("rollback_hardening", root.rollbackHardening) }
+                    }
+                    Rectangle {
+                        height: 30; implicitWidth: abLbl.implicitWidth + 20; radius: Theme.radiusSm
+                        color: Theme.bgCard; border.color: Theme.border; border.width: 1
+                        Text { id: abLbl; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Approve FIM Baseline"; font.family: Theme.fontFamily; font.pixelSize: 11; color: Theme.textMain }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.approvePersistence() }
+                    }
+                }
+
+                ListView {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    clip: true
+                    spacing: 6
+                    boundsBehavior: Flickable.StopAtBounds
+                    model: root.hardeningChecks
+                    delegate: Rectangle {
+                        width: ListView.view.width
+                        height: 36
+                        color: Theme.bgCard
+                        border.color: modelData.passed ? Theme.border : Theme.accentWarning
+                        border.width: 1
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 10
+                            spacing: 10
+                            Text {
+                                Layout.preferredWidth: 260
+                                textFormat: Text.PlainText
+                                text: String(modelData.key || "")
+                                font.family: Theme.monoFont
+                                font.pixelSize: 11
+                                color: Theme.textMain
+                                elide: Text.ElideRight
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                text: String(modelData.detail || "")
+                                font.family: Theme.fontFamily
+                                font.pixelSize: 11
+                                color: Theme.textMuted
+                                elide: Text.ElideRight
+                            }
+                            Text {
+                                textFormat: Text.PlainText
+                                text: String(modelData.current || "") + " (target " + String(modelData.target || "") + ")"
+                                font.family: Theme.monoFont
+                                font.pixelSize: 11
+                                font.bold: !modelData.passed
+                                color: modelData.passed ? Theme.accentSuccess : Theme.accentWarning
+                            }
+                        }
+                    }
+                }
+
+                Rectangle { visible: root.quarantinableIps.length > 0; Layout.fillWidth: true; height: 1; color: Theme.border }
+
+                RowLayout {
+                    visible: root.quarantinableIps.length > 0
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Text {
+                        textFormat: Text.PlainText
+                        text: "BRUTE-FORCE IPs:"
+                        font.family: Theme.monoFont
+                        font.pixelSize: 11
+                        font.bold: true
+                        color: Theme.accentDanger
+                    }
+                    Repeater {
+                        model: root.quarantinableIps
+                        delegate: Rectangle {
+                            height: 28; implicitWidth: qLbl.implicitWidth + 18; radius: Theme.radiusSm
+                            color: Theme.bgCard; border.color: Theme.accentDanger; border.width: 1
+                            Text { id: qLbl; anchors.centerIn: parent; textFormat: Text.PlainText; text: "Quarantine " + String(modelData); font.family: Theme.monoFont; font.pixelSize: 11; color: Theme.accentDanger }
+                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.quarantineIp(modelData) }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ===== TAB 3: OPSEC STUDIO v2 =====
+        Rectangle {
+            visible: root.currentTab === 3
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            radius: Theme.radiusMd
+            color: Theme.bgSurface
+            border.color: Theme.border
+            border.width: 1
+            clip: true
+
+            ColumnLayout {
+                anchors.fill: parent
+                anchors.margins: 24
+                spacing: 16
+
+                Text {
+                    textFormat: Text.PlainText
+                    text: "OpSec Metadata Studio v2"
+                    font.family: Theme.fontFamily
+                    font.pixelSize: 18
+                    font.bold: true
+                    color: Theme.textMain
+                }
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 150
+                    color: Theme.bgCard
+                    border.color: Theme.accent
+                    border.width: 1
+
+                    ColumnLayout {
+                        anchors.centerIn: parent
+                        spacing: 8
+                        Text {
+                            Layout.alignment: Qt.AlignHCenter
+                            textFormat: Text.PlainText
+                            text: "Drop JPEG / PNG / WebP / SVG / PDF anywhere on this window"
+                            font.family: Theme.fontFamily
+                            font.pixelSize: 14
+                            font.bold: true
+                            color: Theme.textMain
+                        }
+                        Text {
+                            Layout.alignment: Qt.AlignHCenter
+                            textFormat: Text.PlainText
+                            text: "Lossless in-memory stripping · SVG active-script blocking · PDF xref-offset preservation"
+                            font.family: Theme.monoFont
+                            font.pixelSize: 11
+                            color: Theme.textMuted
+                        }
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 12
+
+                    Rectangle {
+                        Layout.fillWidth: true; height: 42; radius: Theme.radiusSm
+                        color: Theme.bgCard; border.color: Theme.border; border.width: 1
+                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "Scrub File..."; font.family: Theme.fontFamily; font.pixelSize: 12; color: Theme.textMain }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.openFilePicker() }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true; height: 42; radius: Theme.radiusSm
+                        color: Theme.bgCard; border.color: Theme.border; border.width: 1
+                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "Scrub Downloads"; font.family: Theme.fontFamily; font.pixelSize: 12; color: Theme.textMain }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.scrubDownloads() }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true; height: 42; radius: Theme.radiusSm
+                        color: Theme.bgCard; border.color: Theme.accent; border.width: 1
+                        Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "Scrub Clipboard Image"; font.family: Theme.fontFamily; font.pixelSize: 12; color: Theme.accent }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.scrubClipboard() }
+                    }
+                }
+
+                Item { Layout.fillHeight: true }
             }
         }
     }

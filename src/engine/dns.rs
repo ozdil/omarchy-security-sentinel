@@ -8,7 +8,9 @@ fn omarchy_dns_bin() -> Option<&'static str> {
         .find(|p| Path::new(p).exists())
 }
 
-pub(crate) fn check_dns_leak() -> (ModuleStatus, bool) {
+pub(crate) fn check_dns_leak_with_posture(
+    posture: Option<&OmaBlockPosture>,
+) -> (ModuleStatus, bool) {
     let deadline = Instant::now() + Duration::from_millis(1500);
     let current_provider = omarchy_dns_bin()
         .and_then(|bin| run_cmd_bounded(bin, &[], &[], deadline, 4096))
@@ -58,6 +60,22 @@ pub(crate) fn check_dns_leak() -> (ModuleStatus, bool) {
         items.push("Active Resolver: Standard Gateway DHCP DNS".to_string());
         items.push("Protocol: Cleartext UDP (Port 53 Unencrypted)".to_string());
         items.push("Warning: DNS queries exposed to local network & ISP inspection".to_string());
+    }
+
+    if let Some(p) = posture {
+        if p.enabled && p.doh_dot_safe {
+            let level: String = p
+                .blocking_level
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(32)
+                .collect();
+            items.push(format!(
+                "OmaBlock v2.0 Bridge: DoH/DoT safe filtering active ({}, {} rules)",
+                if level.is_empty() { "default" } else { &level },
+                p.active_rules
+            ));
+        }
     }
 
     let mod_status = ModuleStatus {

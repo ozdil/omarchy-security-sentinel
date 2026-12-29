@@ -81,6 +81,18 @@ pub(crate) struct ModuleStatus {
     pub items: Vec<String>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HardeningCheck {
+    pub id: String,
+    pub label: String,
+    pub key: String,
+    pub current: String,
+    pub target: String,
+    pub passed: bool,
+    pub category: String,
+    pub detail: String,
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 pub(crate) struct SentinelReport {
     pub overall_status: String,
@@ -103,6 +115,20 @@ pub(crate) struct SentinelReport {
     /// Unix time the report was built; lets the UI tell a fresh daemon cache from a stale one
     #[serde(default)]
     pub generated_at: u64,
+    #[serde(default)]
+    pub hardening_score: u32,
+    #[serde(default)]
+    pub hardening_checks: Vec<HardeningCheck>,
+    #[serde(default)]
+    pub quarantinable_ips: Vec<String>,
+    #[serde(default)]
+    pub omablock_bridge_active: bool,
+    #[serde(default)]
+    pub omablock_live_dns: bool,
+    #[serde(default)]
+    pub omablock_blocking_level: String,
+    #[serde(default)]
+    pub omablock_active_rules: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
